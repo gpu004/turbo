@@ -41,7 +41,6 @@ import {
   type PublicQueueFile,
   type QueueFile,
   type QueueFileError,
-  type QueueTooLarge,
   type ResultOf,
 } from "./model";
 
@@ -75,12 +74,7 @@ export class QueueBindingConflict extends Data.TaggedError("QueueBindingConflict
   readonly message: string;
 }> {}
 
-type CommitError =
-  | StorageFailure
-  | QueueFileError
-  | InvariantViolation
-  | QueueTooLarge
-  | CommitAttemptsExhausted;
+type CommitError = StorageFailure | QueueFileError | InvariantViolation | CommitAttemptsExhausted;
 
 export type BrokerError = CommitError | QueueBindingConflict | Overloaded;
 
@@ -289,7 +283,9 @@ export class Broker extends Context.Service<
           (state): ["start" | "joined" | "full", FlushState] => {
             const full =
               state.pending.length >= settings.maxPendingMutations ||
-              (state.pending.length > 0 && state.pendingBytes + bytes > settings.maxQueueBytes);
+              (bytes > 0 &&
+                state.pending.length > 0 &&
+                state.pendingBytes + bytes > settings.maxQueueBytes);
 
             if (full) return ["full", state];
 

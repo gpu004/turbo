@@ -144,10 +144,6 @@ export class InvariantViolation extends Data.TaggedError("InvariantViolation")<{
   readonly message: string;
 }> {}
 
-export class QueueTooLarge extends Data.TaggedError("QueueTooLarge")<{
-  readonly message: string;
-}> {}
-
 export function invariantViolation(
   jobs: readonly QueueJob[],
   completed: readonly CompletedJob[] = [],
@@ -271,21 +267,36 @@ export type QueueMutation = MutationOf;
 
 export type MutationResult = ResultOf;
 
+interface Grant {
+  readonly before: QueueJob;
+  readonly after: LeasedJob;
+}
+
+interface Opening {
+  readonly claim: MutationOf<"claim">;
+  readonly vacant: number;
+}
+
 interface QueueDraft {
   readonly source: QueueFile;
   readonly jobs: QueueJob[];
   readonly completed: CompletedJob[];
-  readonly newLeaseToken: () => LeaseToken;
-  readonly shed: Shedding;
+  readonly grants: Grant[];
+  readonly openings: Opening[];
+  readonly leaseTokenFor: (grant: number) => LeaseToken;
+  readonly limits: Limits;
   changedAt: Instant | undefined;
+  lastMutationAt: Instant;
 }
 
-interface Shedding {
-  readonly refusedPushes: ReadonlySet<JobId>;
-  readonly evictedCompleted: number;
+interface Limits {
+  readonly admitPush: (job: PendingJob, claimsBefore: number) => boolean;
+  readonly maxGrants: number;
 }
 
-const noShedding: Shedding = { refusedPushes: new Set(), evictedCompleted: 0 };
+const unlimited: Limits = { admitPush: () => true, maxGrants: Infinity };
+
+const refuseAllPushes: Limits = { ...unlimited, admitPush: () => false };
 
 type Handlers = {
   [K in MutationKind]: (draft: QueueDraft, mutation: MutationOf<K>) => ResultOf<K>;
@@ -317,17 +328,6 @@ const handlers: Handlers = {
       };
     }
 
-    if (draft.shed.refusedPushes.has(mutation.id)) {
-      return {
-        ok: false,
-        kind: "push",
-        code: "queue_full",
-        message: "queue exceeds configured MAX_QUEUE_BYTES",
-      };
-    }
-
-    if (completed) draft.completed.splice(completedIndex, 1);
-
     const fields: PendingJob = {
       id: mutation.id,
       payload: mutation.payload,
@@ -341,6 +341,17 @@ const handlers: Handlers = {
         ? fields
         : { ...fields, idempotencyKey: mutation.idempotencyKey };
 
+    if (!draft.limits.admitPush(job, draft.openings.length)) {
+      return {
+        ok: false,
+        kind: "push",
+        code: "queue_full",
+        message: "queue exceeds configured MAX_QUEUE_BYTES",
+      };
+    }
+
+    if (completed) draft.completed.splice(completedIndex, 1);
+
     draft.jobs.push(job);
     draft.changedAt = mutation.now;
 
@@ -353,24 +364,19 @@ const handlers: Handlers = {
     for (const [index, job] of draft.jobs.entries()) {
       if (claimed.length >= mutation.maxJobs) break;
 
+      if (draft.grants.length >= draft.limits.maxGrants) break;
+
       if (!isClaimable(job, mutation.now)) continue;
 
-      const leased: LeasedJob = {
-        ...job,
-        state: "leased",
-        attempts: job.attempts + 1,
-        lease: {
-          token: draft.newLeaseToken(),
-          workerId: mutation.workerId,
-          heartbeatAt: mutation.now,
-          expiresAt: addSeconds(mutation.now, mutation.leaseSeconds),
-        },
-      };
+      const leased = leaseJob(job, mutation, draft.leaseTokenFor(draft.grants.length));
 
       draft.jobs[index] = leased;
+      draft.grants.push({ before: job, after: leased });
       claimed.push(leased);
       draft.changedAt = mutation.now;
     }
+
+    draft.openings.push({ claim: mutation, vacant: mutation.maxJobs - claimed.length });
 
     return { ok: true, kind: "claim", jobs: claimed };
   },
@@ -423,18 +429,35 @@ const handlers: Handlers = {
   },
 };
 
+function leaseJob(job: QueueJob, claim: MutationOf<"claim">, token: LeaseToken): LeasedJob {
+  return {
+    ...job,
+    state: "leased",
+    attempts: job.attempts + 1,
+    lease: {
+      token,
+      workerId: claim.workerId,
+      heartbeatAt: claim.now,
+      expiresAt: addSeconds(claim.now, claim.leaseSeconds),
+    },
+  };
+}
+
 function openDraft(
   source: QueueFile,
-  newLeaseToken: () => LeaseToken,
-  shed: Shedding = noShedding,
+  leaseTokenFor: (grant: number) => LeaseToken,
+  limits: Limits,
 ): QueueDraft {
   return {
     source,
     jobs: [...source.jobs],
     completed: supersede(source.jobs, source.completed),
-    newLeaseToken,
-    shed,
+    grants: [],
+    openings: [],
+    leaseTokenFor,
+    limits,
     changedAt: undefined,
+    lastMutationAt: source.updatedAt,
   };
 }
 
@@ -444,84 +467,113 @@ function applyMutation<K extends MutationKind>(
 ): ResultOf<K> {
   const handler: Handlers[K] = handlers[mutation.kind];
 
+  draft.lastMutationAt = mutation.now;
+
   return handler(draft, mutation);
 }
 
-interface ClosedDraft {
-  file: QueueFile;
-  changed: boolean;
+interface SerializedQueue {
+  readonly file: QueueFile;
+  readonly body: string;
+  readonly bytes: number;
 }
 
-function closeDraft(draft: QueueDraft): Effect.Effect<ClosedDraft, InvariantViolation> {
-  const changedAt = draft.changedAt;
-
-  if (changedAt === undefined) return Effect.succeed({ file: draft.source, changed: false });
-
-  const completed = draft.completed
-    .filter((job) => !isAtOrAfter(changedAt, job.expiresAt))
-    .slice(draft.shed.evictedCompleted);
-
-  const violation = invariantViolation(draft.jobs, completed);
-
-  if (violation) {
-    return Effect.fail(
-      new InvariantViolation({
-        queue: draft.source.queue,
-        message: `commit for queue ${draft.source.queue} would break an invariant: ${violation}`,
-      }),
-    );
-  }
-
+function serializeDraft(
+  draft: QueueDraft,
+  completed: readonly CompletedJob[],
+  commitId: CommitId,
+): SerializedQueue {
   const { completed: _previous, ...rest } = draft.source;
 
-  const file: QueueFile = {
+  const live: QueueFile = {
     ...rest,
     revision: draft.source.revision + 1,
-    updatedAt: changedAt,
+    updatedAt: draft.changedAt ?? draft.lastMutationAt,
+    commitId,
     jobs: draft.jobs,
   };
 
-  return Effect.succeed({
-    file: completed.length === 0 ? file : { ...file, completed },
-    changed: true,
-  });
+  const file = completed.length === 0 ? live : { ...live, completed };
+  const body = JSON.stringify(file);
+
+  return { file, body, bytes: new TextEncoder().encode(body).byteLength };
 }
 
-function planShedding(
-  source: QueueFile,
-  file: QueueFile,
-  shed: Shedding,
+function evictOldest(
+  completed: readonly CompletedJob[],
   overflow: number,
-): Shedding | undefined {
+): readonly CompletedJob[] {
   let freed = 0;
   let evicted = 0;
 
-  for (const job of file.completed ?? []) {
+  for (const job of completed) {
     if (freed >= overflow) break;
 
     freed += serializedBytes(job) + 1;
     evicted += 1;
   }
 
-  if (evicted > 0) return { ...shed, evictedCompleted: shed.evictedCompleted + evicted };
+  return completed.slice(evicted);
+}
 
-  const existing = new Set(source.jobs.map((job) => job.id));
-  const added = file.jobs.filter((job) => !existing.has(job.id));
+function admitWithin(
+  room: number,
+  openings: readonly Opening[],
+  leaseToken: () => LeaseToken,
+): Limits["admitPush"] {
+  let remaining = room;
+  let next = 0;
+  let filled = 0;
 
-  if (added.length === 0) return undefined;
+  return (job, claimsBefore) => {
+    if (next < claimsBefore) {
+      next = claimsBefore;
+      filled = 0;
+    }
 
-  const sizes = added.map((job) => serializedBytes(job) + 1);
-  let room = sizes.reduce((total, size) => total + size, 0) - overflow;
-  const refused = new Set(shed.refusedPushes);
+    let opening = openings[next];
 
-  for (const [index, job] of added.entries()) {
-    const size = sizes[index] ?? 0;
+    while (opening && filled >= opening.vacant) {
+      next += 1;
+      filled = 0;
+      opening = openings[next];
+    }
 
-    if (size <= room) room -= size;
-    else refused.add(job.id);
+    const stored = opening ? leaseJob(job, opening.claim, leaseToken()) : job;
+    const bytes = serializedBytes(stored) + 1;
+
+    if (bytes > remaining) return false;
+
+    remaining -= bytes;
+    filled += 1;
+
+    return true;
+  };
+}
+
+function affordableGrants({ grants, jobs, lastMutationAt }: QueueDraft, overflow: number): number {
+  let excess = overflow;
+  let kept = grants.length;
+
+  for (const { before, after } of grants.toReversed()) {
+    if (excess <= 0) break;
+
+    excess -= serializedBytes(after) - serializedBytes(before);
+    kept -= 1;
   }
 
-  return { ...shed, refusedPushes: refused };
+  if (kept > 0) return kept;
+
+  const granted = new Set(grants.map(({ after }) => after.lease.token));
+
+  const leasedAnyway = jobs.some(
+    (job) =>
+      job.state === "leased" &&
+      !granted.has(job.lease.token) &&
+      !isAtOrAfter(lastMutationAt, job.lease.expiresAt),
+  );
+
+  return leasedAnyway ? 0 : 1;
 }
 
 export function serializedBytes(value: QueueFile | QueueJob | CompletedJob | JsonValue): number {
@@ -537,37 +589,97 @@ export type BatchPlan<A> = {
   readonly results: readonly A[];
 } & ({ readonly changed: false } | { readonly changed: true; readonly body: string });
 
+interface Replay<A> {
+  readonly draft: QueueDraft;
+  readonly results: readonly A[];
+}
+
+interface Attempt<A> extends Replay<A>, SerializedQueue {}
+
+function shedNewWork<A>(
+  attempt: (limits: Limits) => Attempt<A>,
+  leaseToken: () => LeaseToken,
+  maxBytes: number,
+): Attempt<A> {
+  let planned = attempt(refuseAllPushes);
+
+  if (planned.bytes <= maxBytes) {
+    const unusedComma = planned.draft.jobs.length === 0 ? 1 : 0;
+    const room = maxBytes - planned.bytes + unusedComma;
+    const admitPush = admitWithin(room, planned.draft.openings, leaseToken);
+    const admitted = attempt({ ...unlimited, admitPush });
+
+    return admitted.bytes <= maxBytes ? admitted : planned;
+  }
+
+  while (planned.bytes > maxBytes) {
+    const maxGrants = affordableGrants(planned.draft, planned.bytes - maxBytes);
+
+    if (maxGrants >= planned.draft.grants.length) break;
+
+    planned = attempt({ ...refuseAllPushes, maxGrants });
+  }
+
+  return planned;
+}
+
 export const planBatch = Effect.fn(function* <A>(
   source: QueueFile,
   mutations: readonly BatchMutation<A>[],
   newLeaseToken: () => LeaseToken,
   maxBytes: number,
   commitId: CommitId,
-): Effect.fn.Return<BatchPlan<A>, InvariantViolation | QueueTooLarge> {
-  let shed: Shedding | undefined;
+): Effect.fn.Return<BatchPlan<A>, InvariantViolation> {
+  const tokens: LeaseToken[] = [];
+  const leaseTokenFor = (grant: number): LeaseToken => (tokens[grant] ??= newLeaseToken());
 
-  while (true) {
-    const draft = openDraft(source, newLeaseToken, shed);
-    const apply: ApplyMutation = (mutation) => applyMutation(draft, mutation);
-    const results = mutations.map((mutation) => mutation(apply));
-    const closed = yield* closeDraft(draft);
+  const replay = (limits: Limits): Replay<A> => {
+    const draft = openDraft(source, leaseTokenFor, limits);
+    const results = mutations.map((mutation) => mutation((input) => applyMutation(draft, input)));
 
-    if (!closed.changed) return { file: closed.file, changed: false, results };
+    return { draft, results };
+  };
 
-    const file = { ...closed.file, commitId };
-    const body = JSON.stringify(file);
-    const overflow = new TextEncoder().encode(body).byteLength - maxBytes;
+  const full = replay(unlimited);
+  const changedAt = full.draft.changedAt;
 
-    if (overflow <= 0) return { file, changed: true, body, results };
+  if (changedAt === undefined) return { file: source, changed: false, results: full.results };
 
-    shed = planShedding(source, closed.file, draft.shed, overflow);
+  const completed = full.draft.completed.filter((job) => !isAtOrAfter(changedAt, job.expiresAt));
+  let planned: Attempt<A> = { ...full, ...serializeDraft(full.draft, completed, commitId) };
 
-    if (!shed) {
-      return yield* new QueueTooLarge({
-        message: `queue exceeds configured MAX_QUEUE_BYTES of ${maxBytes}`,
-      });
-    }
+  if (planned.bytes > maxBytes && completed.length > 0) {
+    const kept = evictOldest(completed, planned.bytes - maxBytes);
+
+    planned = { ...full, ...serializeDraft(full.draft, kept, commitId) };
   }
+
+  if (planned.bytes > maxBytes) {
+    planned = shedNewWork(
+      (limits) => {
+        const limited = replay(limits);
+
+        return { ...limited, ...serializeDraft(limited.draft, [], commitId) };
+      },
+      () => leaseTokenFor(0),
+      maxBytes,
+    );
+  }
+
+  const { draft, results, file, body } = planned;
+
+  if (draft.changedAt === undefined) return { file: source, changed: false, results };
+
+  const violation = invariantViolation(file.jobs, file.completed);
+
+  if (violation) {
+    return yield* new InvariantViolation({
+      queue: source.queue,
+      message: `commit for queue ${source.queue} would break an invariant: ${violation}`,
+    });
+  }
+
+  return { file, changed: true, body, results };
 });
 
 export function emptyQueue(queue: QueueName, now: Instant): QueueFile {

@@ -41,8 +41,10 @@
 (* The retained list of completed jobs is not modeled either. It only      *)
 (* changes those replies, and dropping it to fit MAX_QUEUE_BYTES only      *)
 (* turns them into 404s or new jobs. A push refused for size is never      *)
-(* acknowledged, which is the same as `Push` not being taken. planBatch   *)
-(* fits and serializes the batch before the conditional write.              *)
+(* acknowledged, which is the same as `Push` not being taken. A lease      *)
+(* withheld for size is neither written nor returned, which is the same as *)
+(* `Claim` not being taken. Size never blocks `Heartbeat` or `Complete`.   *)
+(* planBatch fits and serializes the batch before the conditional write.   *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 

@@ -288,6 +288,50 @@ describe("queue broker", () => {
     expect(completed).toEqual(["key-0", "key-1", "key-2", "key-3"].slice(4 - completed.length));
   });
 
+  it("drains a queue that was filled until a push was refused", async () => {
+    const store = memoryStore();
+
+    const exit = await runBroker(
+      store,
+      Broker.use(
+        Effect.fn(function* (broker) {
+          const pushed: JobId[] = [];
+          const drained: JobId[] = [];
+
+          while (true) {
+            const result = yield* broker.push(Q, null, undefined);
+
+            if (!result.ok) break;
+            if ("job" in result) pushed.push(result.job.id);
+          }
+
+          for (const _job of pushed) {
+            const claims = yield* Effect.all(
+              [broker.claim(Q, WorkerId.make("a"), 10), broker.claim(Q, WorkerId.make("b"), 10)],
+              { concurrency: "unbounded" },
+            );
+
+            for (const job of claims.flatMap((claim) => claim.jobs)) {
+              const heartbeat = yield* broker.heartbeat(Q, job.id, job.lease.token);
+              const completion = yield* broker.complete(Q, job.id, job.lease.token);
+
+              if (heartbeat.ok && completion.ok) drained.push(job.id);
+            }
+          }
+
+          return { pushed, drained };
+        }),
+      ),
+      { MAX_QUEUE_BYTES: "1024", QUEUE_BATCH_WINDOW_MS: "1" },
+    );
+
+    if (!Exit.isSuccess(exit)) throw new Error(`broker failed: ${String(exit.cause)}`);
+
+    expect(exit.value.pushed.length).toBeGreaterThan(1);
+    expect(exit.value.drained).toEqual(exit.value.pushed);
+    expect(store.file()?.jobs).toEqual([]);
+  });
+
   it("waits QUEUE_COMMIT_INTERVAL_MS between writes and batches what arrives meanwhile", async () => {
     const store = memoryStore();
 
@@ -375,7 +419,11 @@ describe("queue broker", () => {
       store,
       Broker.use((broker) =>
         Effect.all(
-          [broker.push(Q, { n: 1 }, undefined), Effect.flip(broker.push(Q, { n: 2 }, undefined))],
+          [
+            broker.push(Q, { n: 1 }, undefined),
+            Effect.flip(broker.push(Q, { n: 2 }, undefined)),
+            Effect.flip(broker.claim(Q, WorkerId.make("w"), 1)),
+          ],
           { concurrency: "unbounded" },
         ),
       ),
@@ -383,7 +431,11 @@ describe("queue broker", () => {
     );
 
     expect(exit).toEqual(
-      Exit.succeed([expect.objectContaining({ ok: true }), expect.any(Overloaded)]),
+      Exit.succeed([
+        expect.objectContaining({ ok: true }),
+        expect.any(Overloaded),
+        expect.any(Overloaded),
+      ]),
     );
     expect(store.file()?.jobs).toHaveLength(1);
   });
@@ -432,6 +484,44 @@ describe("queue broker", () => {
 
     expect(exit).toEqual(
       Exit.succeed([expect.objectContaining({ ok: true }), expect.any(Overloaded)]),
+    );
+  });
+
+  it("accepts claims, heartbeats, and completions while an oversized push waits", async () => {
+    const store = memoryStore();
+
+    const exit = await runBroker(
+      store,
+      Broker.use(
+        Effect.fn(function* (broker) {
+          yield* broker.push(Q, 1, undefined);
+          yield* broker.push(Q, 2, undefined);
+
+          const [first] = (yield* broker.claim(Q, WorkerId.make("w"), 1)).jobs;
+
+          if (!first) throw new Error("expected a claimed job");
+
+          return yield* Effect.all(
+            [
+              broker.push(Q, "x".repeat(2_048), undefined),
+              broker.heartbeat(Q, first.id, first.lease.token),
+              broker.complete(Q, first.id, first.lease.token),
+              broker.claim(Q, WorkerId.make("w"), 1),
+            ],
+            { concurrency: "unbounded" },
+          );
+        }),
+      ),
+      { MAX_QUEUE_BYTES: "1024" },
+    );
+
+    expect(exit).toEqual(
+      Exit.succeed([
+        expect.objectContaining({ ok: false, code: "queue_full" }),
+        expect.objectContaining({ ok: true, kind: "heartbeat" }),
+        expect.objectContaining({ ok: true, kind: "complete" }),
+        expect.objectContaining({ ok: true, jobs: [expect.anything()] }),
+      ]),
     );
   });
 

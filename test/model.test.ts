@@ -392,6 +392,55 @@ describe("queue model", () => {
     expect(plan.results[2]).toEqual({ kind: "claim", ok: true, jobs: plan.file.jobs });
   });
 
+  it("charges a push for the lease a later claim in the batch gives it", () => {
+    const source = emptyQueue(Q, NOW);
+    const claimOne = claim("worker-a", 1, NOW);
+    const { file } = runBatch(source, [push("job-1"), claimOne], tokens("lease-a"));
+    const mutations = [push("job-1"), push("job-2"), claimOne];
+    const plan = runBatch(source, mutations, tokens("lease-a"), serializedBytes(file));
+
+    expect(plan.file).toEqual(file);
+    expect(plan.results).toMatchObject([
+      { ok: true, duplicate: false },
+      { ok: false, code: "queue_full" },
+      { ok: true, jobs: [{ id: "job-1" }] },
+    ]);
+  });
+
+  it("does not charge a push for a claim that came before it", () => {
+    const source = emptyQueue(Q, NOW);
+    const claimOne = claim("worker-a", 1, NOW);
+    const { file } = runBatch(source, [claimOne, push("job-1")], tokens());
+    const mutations = [claimOne, push("job-1"), push("job-2")];
+    const plan = runBatch(source, mutations, tokens("lease-a"), serializedBytes(file));
+
+    expect(plan.file).toEqual(file);
+    expect(plan.results).toMatchObject([
+      { ok: true, jobs: [] },
+      { ok: true, duplicate: false },
+      { ok: false, code: "queue_full" },
+    ]);
+  });
+
+  it("claims fewer jobs when the leases do not all fit", () => {
+    const pushes = [push("job-1"), push("job-2"), push("job-3")];
+    const queued = runBatch(emptyQueue(Q, NOW), pushes, tokens()).file;
+    const two = runBatch(queued, [claim("worker-a", 2, NOW)], tokens("a", "b"));
+    const cap = serializedBytes(two.file);
+    const fitted = runBatch(queued, [claim("worker-a", 3, NOW)], tokens("a", "b", "c"), cap);
+    const lone = runBatch(queued, [claim("worker-a", 3, NOW)], tokens("a", "b", "c"), 1);
+    const full = runBatch(lone.file, [claim("worker-b", 3, NOW)], tokens("b", "c"), 1);
+
+    expect(fitted.results).toEqual(two.results);
+    expect(fitted.file).toEqual(two.file);
+    expect(lone.results).toMatchObject([{ ok: true, jobs: [{ id: "job-1" }] }]);
+    expect(full).toEqual({
+      file: lone.file,
+      changed: false,
+      results: [{ ok: true, kind: "claim", jobs: [] }],
+    });
+  });
+
   it("leaves the source file untouched", () => {
     const source = runBatch(emptyQueue(Q, NOW), [push("job-1")], tokens()).file;
     const before = structuredClone(source);

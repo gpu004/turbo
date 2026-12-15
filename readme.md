@@ -16,7 +16,15 @@ R2 is the durable record. Durable Objects coordinate access, but the broker can 
 - conditional R2 writes, so an unexpected second writer cannot silently overwrite the queue
 - one broker per queue, which avoids a global Durable Object bottleneck
 
-Each group commit rewrites the whole queue. Completed jobs are kept in it until their retention ends, so they count toward `MAX_QUEUE_BYTES`. When a commit would exceed the cap, the broker first drops the oldest completed jobs, which makes idempotency after completion best-effort. If that is not enough, it refuses pushes that do not fit with `507`, in arrival order, and commits the rest of the batch. Keep queue metadata below the default 8 MiB cap. Job payloads should reference large data rather than contain it. The cap leaves room for the source object, the updated copy, and serialized JSON within Cloudflare's 128 MB isolate limit.
+Each group commit rewrites the whole queue. Completed jobs are kept in it until their retention ends, so they count toward `MAX_QUEUE_BYTES`. The cap limits new jobs and extra leases. It never fails a commit or stops a queue from draining. When a commit would exceed the cap, the broker sheds work in this order and commits the rest of the batch:
+
+1. It drops the oldest completed jobs, which makes idempotency after completion best-effort.
+2. It refuses pushes that do not fit with `507`, in arrival order, and keeps smaller ones that do fit.
+3. It grants fewer leases, so a claim returns fewer jobs than it could have.
+
+Heartbeats and completions always go through. The broker also grants one lease over the cap when the queue would otherwise have no live lease, so jobs can always be claimed and completed. The stored object can therefore exceed the cap by about one lease, and a queue stored above a lowered cap keeps working until it has drained below it.
+
+Keep queue metadata below the default 8 MiB cap. Job payloads should reference large data rather than contain it. The cap leaves room for the source object, the updated copy, and serialized JSON within Cloudflare's 128 MB isolate limit.
 
 R2 accepts about one write per second to the same key, so the broker writes a queue at most once per `QUEUE_COMMIT_INTERVAL_MS`. Requests that arrive while it waits join the next commit. A request can therefore take up to about one interval longer than its own R2 write. The broker retries a commit after a retryable R2 error (`429` and transient server errors) with jittered backoff. Each write carries a commit id, so a write that R2 applied but reported as failed is recognised on reload and not applied twice, provided no other broker wrote the queue in between.
 
@@ -62,6 +70,8 @@ curl -s http://localhost:8787/queues/indexing/claims \
   --data '{"workerId":"indexer-7","maxJobs":10}'
 ```
 
+A claim returns the earliest claimable jobs. `jobs` can hold fewer than `maxJobs`, and can be empty while jobs are waiting if the queue is at `MAX_QUEUE_BYTES` and another lease is live. Claim again later.
+
 Each job in the claim response contains a token at `lease.token`. Only claim and heartbeat responses include it. Send that token as `leaseToken` with heartbeats and completion calls:
 
 ```sh
@@ -84,7 +94,7 @@ curl -s http://localhost:8787/queues/indexing
 
 `GET /health` does not touch R2. It only confirms that the Worker is running.
 
-Any mutation can get `503` with a `Retry-After` header. The code is `overloaded` when `MAX_PENDING_MUTATIONS` requests, or `MAX_QUEUE_BYTES` of pushed payloads, are already waiting for the next commit, and `storage_unavailable` when R2 still fails after five attempts. A `storage_unavailable` mutation may still have been committed, so retry pushes with the same idempotency key.
+Any mutation can get `503` with a `Retry-After` header. The code is `overloaded` when `MAX_PENDING_MUTATIONS` requests are already waiting for the next commit, or when a push would take the payloads waiting with it above `MAX_QUEUE_BYTES`, and `storage_unavailable` when R2 still fails after five attempts. A `storage_unavailable` mutation may still have been committed, so retry pushes with the same idempotency key.
 
 ## Deploy
 
@@ -108,7 +118,7 @@ The defaults live in `wrangler.jsonc`:
 | `QUEUE_COMMIT_INTERVAL_MS` | `1000` | Minimum time between the starts of two R2 writes for one queue |
 | `MAX_PENDING_MUTATIONS` | `10000` | Requests waiting for a commit before new ones get `503` |
 | `COMPLETED_RETENTION_SECONDS` | `3600` | How long a completed job's idempotency key and lease token are kept |
-| `MAX_QUEUE_BYTES` | `8388608` | Maximum serialized queue object size |
+| `MAX_QUEUE_BYTES` | `8388608` | Serialized queue object size above which new jobs and extra leases are refused |
 | `MAX_REQUEST_BYTES` | `262144` | Maximum JSON request body size |
 
 Each named queue uses its own Durable Object and R2 key. Split work across queue names when one broker reaches its request-rate limit.
