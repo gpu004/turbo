@@ -1,11 +1,11 @@
 import { Effect } from "effect";
 import { describe, expectTypeOf, it } from "vitest";
-import { Instant, JobId, LeaseToken, QueueName, WorkerId } from "../src/domain";
+import { CommitId, Instant, JobId, LeaseToken, QueueName, WorkerId } from "../src/domain";
 import {
-  applyMutation,
   emptyQueue,
-  openDraft,
+  planBatch,
   publicJob,
+  type BatchMutation,
   type LeasedJob,
   type PublicJob,
   type QueueJob,
@@ -18,37 +18,50 @@ const jobId = JobId.make("job-1");
 
 const token = LeaseToken.make("lease-1");
 
-const draft = openDraft(emptyQueue(QueueName.make("q"), now), () => token);
+function checkMutationTypes(mutation: BatchMutation<void>): void {
+  Effect.runSync(
+    planBatch(
+      emptyQueue(QueueName.make("q"), now),
+      [mutation],
+      () => token,
+      1024,
+      CommitId.make("types"),
+    ),
+  );
+}
 
 describe("compile-time guarantees", () => {
-  it("rejects unvalidated or swapped identifiers", () => {
-    // @ts-expect-error a raw string is not a JobId
-    applyMutation(draft, { kind: "complete", jobId: "job-1", leaseToken: token, now });
+  it("rejects unvalidated or swapped identifiers", () =>
+    checkMutationTypes((apply) => {
+      // @ts-expect-error a raw string is not a JobId
+      apply({ kind: "complete", jobId: "job-1", leaseToken: token, now });
 
-    // @ts-expect-error jobId and leaseToken are swapped
-    applyMutation(draft, { kind: "complete", jobId: token, leaseToken: jobId, now });
+      // @ts-expect-error jobId and leaseToken are swapped
+      apply({ kind: "complete", jobId: token, leaseToken: jobId, now });
 
-    // @ts-expect-error a raw string is not an Instant
-    applyMutation(draft, { kind: "complete", jobId, leaseToken: token, now: "yesterday" });
-  });
+      // @ts-expect-error a raw string is not an Instant
+      apply({ kind: "complete", jobId, leaseToken: token, now: "yesterday" });
+    }));
 
-  it("rejects mutations missing fields for their kind", () => {
-    // @ts-expect-error heartbeat needs leaseSeconds
-    applyMutation(draft, { kind: "heartbeat", jobId, leaseToken: token, now });
-  });
+  it("rejects mutations missing fields for their kind", () =>
+    checkMutationTypes((apply) => {
+      // @ts-expect-error heartbeat needs leaseSeconds
+      apply({ kind: "heartbeat", jobId, leaseToken: token, now });
+    }));
 
-  it("ties each mutation kind to its own result type", () => {
-    const result = applyMutation(draft, {
-      kind: "claim",
-      workerId: WorkerId.make("w"),
-      maxJobs: 1,
-      leaseSeconds: 60,
-      now,
-    });
+  it("ties each mutation kind to its own result type", () =>
+    checkMutationTypes((apply) => {
+      const result = apply({
+        kind: "claim",
+        workerId: WorkerId.make("w"),
+        maxJobs: 1,
+        leaseSeconds: 60,
+        now,
+      });
 
-    expectTypeOf(result.kind).toEqualTypeOf<"claim">();
-    expectTypeOf(result.jobs).toEqualTypeOf<readonly LeasedJob[]>();
-  });
+      expectTypeOf(result.kind).toEqualTypeOf<"claim">();
+      expectTypeOf(result.jobs).toEqualTypeOf<readonly LeasedJob[]>();
+    }));
 
   it("makes a lease-less leased job and job mutation unrepresentable", () => {
     const fields = { id: jobId, payload: null, enqueuedAt: now, attempts: 0 };

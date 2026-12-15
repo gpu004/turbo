@@ -1,23 +1,32 @@
 import { Effect } from "effect";
 import { describe, expect, expectTypeOf, it } from "vitest";
-import { IdempotencyKey, Instant, JobId, LeaseToken, QueueName, WorkerId } from "../src/domain";
 import {
-  applyBatch,
-  applyMutation,
-  closeDraft,
+  CommitId,
+  IdempotencyKey,
+  Instant,
+  JobId,
+  LeaseToken,
+  QueueName,
+  WorkerId,
+} from "../src/domain";
+import {
   emptyQueue,
   invariantViolation,
-  openDraft,
   parseQueueFile,
-  type BatchResult,
+  planBatch,
+  serializedBytes,
   type LeasedJob,
+  type MutationOf,
   type PendingJob,
+  type QueueFile,
   type QueueMutation,
 } from "../src/model";
 
 const NOW = Instant.make("2026-08-31T12:00:00.000Z");
 
 const Q = QueueName.make("indexing");
+
+const COMMIT_ID = CommitId.make("test-commit");
 
 describe("queue file parser", () => {
   it("parses a valid queue file", () => {
@@ -105,16 +114,10 @@ describe("queue file parser", () => {
 });
 
 describe("queue invariants", () => {
-  it("refuses to close a draft that breaks one", () => {
-    const draft = openDraft(runBatch(emptyQueue(Q, NOW), [push("job-1")], tokens()).file, tokens());
-
-    const [job] = draft.jobs;
-
-    if (!job) throw new Error("expected one job");
-    draft.jobs.push(job);
-    draft.changedAt = NOW;
-
-    expect(() => Effect.runSync(closeDraft(draft))).toThrow("job job-1 appears twice");
+  it("refuses a batch that would break an invariant", () => {
+    expect(() => runBatch(emptyQueue(Q, NOW), [push("job-1"), push("job-1")], tokens())).toThrow(
+      "job job-1 appears twice",
+    );
   });
 
   it("reports each kind of violation", () => {
@@ -334,7 +337,7 @@ describe("queue model", () => {
     expect(repeats.changed).toBe(false);
   });
 
-  it("refuses the pushes and drops the oldest completed jobs it is told to shed", () => {
+  it("evicts the oldest completion to fit a new job", () => {
     const queued = runBatch(emptyQueue(Q, NOW), [push("job-1"), push("job-2")], tokens()).file;
     const leased = runBatch(queued, [claim("worker-a", 2, NOW)], tokens("a", "b")).file;
 
@@ -344,20 +347,49 @@ describe("queue model", () => {
       tokens(),
     ).file;
 
-    const draft = openDraft(done, tokens(), {
-      refusedPushes: new Set([JobId.make("job-3")]),
-      evictedCompleted: 1,
+    const mutations = [push("job-3")];
+    const { file } = runBatch(done, mutations, tokens());
+    const cap = serializedBytes({ ...file, completed: file.completed?.slice(1) ?? [] });
+    const fitted = runBatch(done, mutations, tokens(), cap);
+
+    expect(fitted.results).toMatchObject([{ ok: true }]);
+    expect(fitted.file.jobs.map((job) => job.id)).toEqual(["job-3"]);
+    expect(fitted.file.completed?.map((job) => job.jobId)).toEqual(["job-2"]);
+  });
+
+  it("refuses pushes that do not fit in the serialized UTF-8 write", () => {
+    const source = emptyQueue(Q, NOW);
+    const small = { ...push("small"), payload: "é" };
+    const large = { ...push("large"), payload: "large".repeat(100) };
+    const { file } = runBatch(source, [small], tokens());
+    const body = JSON.stringify(file);
+    const cap = new TextEncoder().encode(body).byteLength;
+
+    expect(runBatch(source, [large, small], tokens(), cap)).toMatchObject({
+      changed: true,
+      body,
+      results: [{ ok: false, code: "queue_full" }, { ok: true }],
     });
+    expect(runBatch(source, [small], tokens(), cap - 1)).toMatchObject({
+      changed: false,
+      file: source,
+      results: [{ ok: false, code: "queue_full" }],
+    });
+  });
 
-    const results = [push("job-3"), push("job-4")].map((mutation) =>
-      applyMutation(draft, mutation),
-    );
+  it("returns the claim from the replay after refusing an earlier push", () => {
+    const source = emptyQueue(Q, NOW);
+    const oversized = { ...push("oversized"), payload: "x".repeat(2_048) };
+    const mutations = [oversized, push("fits"), claim("worker-a", 1, NOW)];
+    const plan = runBatch(source, mutations, tokens("lease-a", "lease-b"), 1_024);
 
-    const closed = Effect.runSync(closeDraft(draft));
-
-    expect(results).toMatchObject([{ ok: false, code: "queue_full" }, { ok: true }]);
-    expect(closed.file.jobs.map((job) => job.id)).toEqual(["job-4"]);
-    expect(closed.file.completed?.map((job) => job.jobId)).toEqual(["job-2"]);
+    expect(plan.changed).toBe(true);
+    expect(plan.results.slice(0, 2)).toMatchObject([
+      { kind: "push", ok: false, code: "queue_full" },
+      { kind: "push", ok: true, job: { id: "fits" } },
+    ]);
+    expect(plan.file.jobs).toMatchObject([{ id: "fits", state: "leased" }]);
+    expect(plan.results[2]).toEqual({ kind: "claim", ok: true, jobs: plan.file.jobs });
   });
 
   it("leaves the source file untouched", () => {
@@ -381,7 +413,7 @@ describe("types", () => {
   });
 });
 
-function push(id: string, idempotencyKey?: string): QueueMutation {
+function push(id: string, idempotencyKey?: string): MutationOf<"push"> {
   return {
     kind: "push",
     id: JobId.make(id),
@@ -417,6 +449,19 @@ function tokens(...values: string[]): () => LeaseToken {
   };
 }
 
-function runBatch(...args: Parameters<typeof applyBatch>): BatchResult {
-  return Effect.runSync(applyBatch(...args));
+function runBatch(
+  file: QueueFile,
+  mutations: readonly QueueMutation[],
+  newLeaseToken: () => LeaseToken,
+  maxBytes = 8 * 1024 * 1024,
+) {
+  return Effect.runSync(
+    planBatch(
+      file,
+      mutations.map((mutation) => (apply) => apply(mutation)),
+      newLeaseToken,
+      maxBytes,
+      COMMIT_ID,
+    ),
+  );
 }

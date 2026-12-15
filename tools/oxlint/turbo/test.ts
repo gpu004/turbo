@@ -3,8 +3,10 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import config from "../../../oxlint.config.ts";
 import turboPlugin, { RULE_OWNERS } from "./index.ts";
 
+const CONFIG_PATH = "oxlint.config.ts";
 const FIXTURES = "tools/oxlint/turbo/fixtures";
 
 const MARKER = /\/\/ expect: (turbo\/[a-z-]+)/;
@@ -14,16 +16,6 @@ interface Diagnostic {
   filename: string;
   message: string;
   labels: Array<{ span: { line: number } }>;
-}
-
-interface OverrideConfig {
-  files: string[];
-  rules?: Record<string, unknown>;
-}
-
-interface LintConfig {
-  rules: Record<string, unknown>;
-  overrides?: OverrideConfig[];
 }
 
 const failures: string[] = [];
@@ -59,7 +51,7 @@ function expectedDiagnostics(): Set<string> {
 function actualDiagnostics(): Set<string> {
   const actual = new Set<string>();
 
-  for (const diagnostic of runOxlint(".oxlintrc.json", FIXTURES)) {
+  for (const diagnostic of runOxlint(CONFIG_PATH, FIXTURES)) {
     const rule = /^turbo\((.+)\)$/.exec(diagnostic.code)?.[1];
     const line = diagnostic.labels[0]?.span.line;
 
@@ -130,17 +122,15 @@ for (const entry of actual) {
 
 verifyNoCommentsRatchet();
 
-const config: LintConfig = JSON.parse(readFileSync(".oxlintrc.json", "utf8"));
-
 for (const rule of Object.keys(turboPlugin.rules)) {
-  if (config.rules[`turbo/${rule}`] === undefined) {
-    failures.push(`turbo/${rule} is not enabled in .oxlintrc.json`);
+  if (config.rules?.[`turbo/${rule}`] === undefined) {
+    failures.push(`turbo/${rule} is not enabled in ${CONFIG_PATH}`);
   }
 
   if (!RULE_OWNERS[rule]) failures.push(`turbo/${rule} has no entry in RULE_OWNERS`);
 }
 
-const noCommentsSetting = config.rules["turbo/no-comments"];
+const noCommentsSetting = config.rules?.["turbo/no-comments"];
 
 if (Array.isArray(noCommentsSetting)) {
   const option = noCommentsSetting[1];
@@ -151,12 +141,12 @@ if (Array.isArray(noCommentsSetting)) {
     if (typeof budgets === "object" && budgets !== null) {
       for (const [file, budget] of Object.entries(budgets)) {
         if (!existsSync(file)) {
-          failures.push(`.oxlintrc.json no-comments ratchet names missing file ${file}`);
+          failures.push(`${CONFIG_PATH} no-comments ratchet names missing file ${file}`);
         }
 
         if (typeof budget !== "number" || budget <= 0) {
           failures.push(
-            `.oxlintrc.json no-comments ratchet for ${file} must be a positive integer (remove entry when 0)`,
+            `${CONFIG_PATH} no-comments ratchet for ${file} must be a positive integer (remove entry when 0)`,
           );
         }
       }
@@ -166,7 +156,7 @@ if (Array.isArray(noCommentsSetting)) {
 
 for (const override of config.overrides ?? []) {
   for (const file of override.files) {
-    if (!existsSync(file)) failures.push(`.oxlintrc.json override names missing file ${file}`);
+    if (!existsSync(file)) failures.push(`${CONFIG_PATH} override names missing file ${file}`);
   }
 
   for (const [name, setting] of Object.entries(override.rules ?? {})) {
@@ -179,7 +169,7 @@ for (const override of config.overrides ?? []) {
     for (const file of override.files) {
       if (!owners.includes(file)) {
         failures.push(
-          `.oxlintrc.json turns off ${name} for ${file}, which RULE_OWNERS does not list. Move the code into ${owners.join(" or ")} instead.`,
+          `${CONFIG_PATH} turns off ${name} for ${file}, which RULE_OWNERS does not list. Move the code into ${owners.join(" or ")} instead.`,
         );
       }
     }

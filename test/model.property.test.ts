@@ -3,6 +3,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   addSeconds,
+  CommitId,
   IdempotencyKey,
   Instant,
   isAtOrAfter,
@@ -12,8 +13,8 @@ import {
   WorkerId,
 } from "../src/domain";
 import {
-  applyBatch,
   emptyQueue,
+  planBatch,
   publicQueueFile,
   type MutationResult,
   type QueueFile,
@@ -28,6 +29,8 @@ const LEASE_SECONDS = 30;
 const RETAIN_SECONDS = 40;
 
 const QUEUE = QueueName.make("property");
+
+const COMMIT_ID = CommitId.make("property-commit");
 
 const GHOST_JOB = JobId.make("ghost-job");
 
@@ -132,9 +135,7 @@ describe("queue model properties", () => {
       fc.property(workloadArbitrary, (intents) => {
         const sequential = runSequentially(intents);
 
-        const batch = Effect.runSync(
-          applyBatch(emptyQueue(QUEUE, BASE), sequential.mutations, tokenSource()),
-        );
+        const batch = runBatch(emptyQueue(QUEUE, BASE), sequential.mutations, tokenSource());
 
         const last = sequential.steps.at(-1)?.after;
 
@@ -160,10 +161,10 @@ function runSequentially(intents: readonly Intent[]): Run {
     now = addSeconds(now, intent.advance);
 
     const mutation = toMutation(intent, index, now, jobIds, tokens);
-    const applied = Effect.runSync(applyBatch(file, [mutation], newLeaseToken));
+    const applied = runBatch(file, [mutation], newLeaseToken);
     const result = applied.results[0];
 
-    if (!result) throw new Error("applyBatch returned no result for a single mutation");
+    if (!result) throw new Error("planBatch returned no result for a single mutation");
 
     if (result.kind === "push" && result.ok && !result.duplicate) jobIds.push(result.job.id);
 
@@ -175,6 +176,22 @@ function runSequentially(intents: readonly Intent[]): Run {
   }
 
   return { mutations, steps };
+}
+
+function runBatch(
+  file: QueueFile,
+  mutations: readonly QueueMutation[],
+  newLeaseToken: () => LeaseToken,
+) {
+  return Effect.runSync(
+    planBatch(
+      file,
+      mutations.map((mutation) => (apply) => apply(mutation)),
+      newLeaseToken,
+      8 * 1024 * 1024,
+      COMMIT_ID,
+    ),
+  );
 }
 
 function toMutation(

@@ -20,12 +20,14 @@
     "effect": "4.1.4"
   },
   "devDependencies": {
+    "@cloudflare/oxlint-config": "0.1.0",
     "@cloudflare/vitest-plugin": "1.8.3",
-    "@oxlint/plugins": "1.80.0",
+    "@oxlint/plugins": "1.94.0",
     "@types/node": "^24.3.0",
     "fast-check": "4.10.2",
     "oxfmt": "^0.79.0",
-    "oxlint": "^1.80.0",
+    "oxlint": "1.94.0",
+    "tsrs": "0.25.0-ts7.1.0-beta",
     "typescript": "^7.0.2",
     "vitest": "^4.1.11",
     "wrangler": "4.163.0"

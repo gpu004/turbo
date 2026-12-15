@@ -1,6 +1,5 @@
 import {
   Cause,
-  Context,
   Data,
   Effect,
   Layer,
@@ -11,6 +10,7 @@ import {
   Stream,
 } from "effect";
 import { QueueBroker, type Unavailable } from "./broker";
+import { Brokers, type BrokerCallFailed } from "./broker-client";
 import { Settings } from "./config";
 import {
   IdempotencyKey,
@@ -21,9 +21,8 @@ import {
   QueueName,
   WorkerId,
 } from "./domain";
-import type { MutationResult, PublicQueueFile } from "./model";
+import type { MutationResult } from "./model";
 import { route, type Route } from "./router";
-import { decode, encode, type Encoded } from "./rpc";
 
 export { QueueBroker };
 
@@ -59,24 +58,9 @@ class HttpError extends Data.TaggedError("HttpError")<{
   readonly message: string;
 }> {}
 
-class BrokerCallFailed extends Data.TaggedError("BrokerCallFailed")<{
-  readonly message: string;
-}> {}
-
 class BodyReadFailed extends Data.TaggedError("BodyReadFailed")<{
   readonly message: string;
 }> {}
-
-type BrokerStub = DurableObjectStub<QueueBroker>;
-
-class Brokers extends Context.Service<
-  Brokers,
-  { readonly forQueue: (queue: QueueName) => BrokerStub }
->()("turbo/Brokers") {
-  static fromNamespace(namespace: DurableObjectNamespace<QueueBroker>): Layer.Layer<Brokers> {
-    return Layer.succeed(Brokers, { forQueue: (queue) => namespace.getByName(queue) });
-  }
-}
 
 type RequestError = HttpError | BrokerCallFailed | BodyReadFailed;
 
@@ -87,7 +71,7 @@ const routes: ReadonlyArray<Route<Request, RequestError, Settings | Brokers>> = 
     Effect.gen(function* () {
       const queue = yield* pathParam(QueueName, params.queue, "invalid_queue");
 
-      return jsonText(yield* callBroker(queue, (broker) => broker.inspect(queue)));
+      return jsonText(yield* Brokers.use((brokers) => brokers.forQueue(queue).inspect()));
     }),
   ),
 
@@ -98,10 +82,8 @@ const routes: ReadonlyArray<Route<Request, RequestError, Settings | Brokers>> = 
       const rawKey = request.headers.get("idempotency-key")?.trim() || input.idempotencyKey?.trim();
       const idempotencyKey = rawKey ? yield* parseIdempotencyKey(rawKey) : undefined;
 
-      const result = decode(
-        yield* callBroker(queue, (broker) =>
-          broker.push(queue, encode(input.payload), idempotencyKey),
-        ),
+      const result = yield* Brokers.use((brokers) =>
+        brokers.forQueue(queue).push(input.payload, idempotencyKey),
       );
 
       if (result.kind === "unavailable") return yield* unavailableResponse(result);
@@ -119,8 +101,8 @@ const routes: ReadonlyArray<Route<Request, RequestError, Settings | Brokers>> = 
       const queue = yield* pathParam(QueueName, params.queue, "invalid_queue");
       const input = yield* readJson(request, ClaimBodySchema);
 
-      const result = decode(
-        yield* callBroker(queue, (broker) => broker.claim(queue, input.workerId, input.maxJobs)),
+      const result = yield* Brokers.use((brokers) =>
+        brokers.forQueue(queue).claim(input.workerId, input.maxJobs),
       );
 
       if (result.kind === "unavailable") return yield* unavailableResponse(result);
@@ -136,9 +118,7 @@ const routes: ReadonlyArray<Route<Request, RequestError, Settings | Brokers>> = 
       const input = yield* readJson(request, LeaseBodySchema);
 
       return yield* mutationResponse(
-        decode(
-          yield* callBroker(queue, (broker) => broker.heartbeat(queue, jobId, input.leaseToken)),
-        ),
+        yield* Brokers.use((brokers) => brokers.forQueue(queue).heartbeat(jobId, input.leaseToken)),
       );
     }),
   ),
@@ -150,9 +130,7 @@ const routes: ReadonlyArray<Route<Request, RequestError, Settings | Brokers>> = 
       const input = yield* readJson(request, LeaseBodySchema);
 
       return yield* mutationResponse(
-        decode(
-          yield* callBroker(queue, (broker) => broker.complete(queue, jobId, input.leaseToken)),
-        ),
+        yield* Brokers.use((brokers) => brokers.forQueue(queue).complete(jobId, input.leaseToken)),
       );
     }),
   ),
@@ -206,19 +184,6 @@ function handleRequest(request: Request): Effect.Effect<Response, never, Setting
           json({ error: { code: "internal_error", message: "queue operation failed" } }, 500),
         ),
       );
-    }),
-  );
-}
-
-function callBroker<A>(
-  queue: QueueName,
-  call: (broker: BrokerStub) => Promise<A>,
-): Effect.Effect<A, BrokerCallFailed, Brokers> {
-  return Brokers.use((brokers) =>
-    Effect.tryPromise({
-      try: () => call(brokers.forQueue(queue)),
-      catch: (error) =>
-        new BrokerCallFailed({ message: error instanceof Error ? error.message : String(error) }),
     }),
   );
 }
@@ -283,7 +248,7 @@ function readJson<A>(
   schema: Schema.Codec<A, JsonValue>,
 ): Effect.Effect<A, HttpError | BodyReadFailed, Settings> {
   return Effect.gen(function* () {
-    const body = request.body;
+    const body: ReadableStream<Uint8Array> | null = request.body;
 
     if (!body) {
       return yield* new HttpError({
@@ -397,12 +362,8 @@ function json(
   });
 }
 
-function jsonText<T extends JsonResponseBody | PublicQueueFile>(
-  value: Encoded<T>,
-  status = 200,
-): Response {
+function jsonText(value: string): Response {
   return new Response(value, {
-    status,
     headers: {
       "cache-control": "no-store",
       "content-type": "application/json; charset=utf-8",

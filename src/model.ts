@@ -144,6 +144,10 @@ export class InvariantViolation extends Data.TaggedError("InvariantViolation")<{
   readonly message: string;
 }> {}
 
+export class QueueTooLarge extends Data.TaggedError("QueueTooLarge")<{
+  readonly message: string;
+}> {}
+
 export function invariantViolation(
   jobs: readonly QueueJob[],
   completed: readonly CompletedJob[] = [],
@@ -267,7 +271,7 @@ export type QueueMutation = MutationOf;
 
 export type MutationResult = ResultOf;
 
-export interface QueueDraft {
+interface QueueDraft {
   readonly source: QueueFile;
   readonly jobs: QueueJob[];
   readonly completed: CompletedJob[];
@@ -276,7 +280,7 @@ export interface QueueDraft {
   changedAt: Instant | undefined;
 }
 
-export interface Shedding {
+interface Shedding {
   readonly refusedPushes: ReadonlySet<JobId>;
   readonly evictedCompleted: number;
 }
@@ -419,7 +423,7 @@ const handlers: Handlers = {
   },
 };
 
-export function openDraft(
+function openDraft(
   source: QueueFile,
   newLeaseToken: () => LeaseToken,
   shed: Shedding = noShedding,
@@ -434,7 +438,7 @@ export function openDraft(
   };
 }
 
-export function applyMutation<K extends MutationKind>(
+function applyMutation<K extends MutationKind>(
   draft: QueueDraft,
   mutation: MutationOf<K>,
 ): ResultOf<K> {
@@ -443,12 +447,12 @@ export function applyMutation<K extends MutationKind>(
   return handler(draft, mutation);
 }
 
-export interface ClosedDraft {
+interface ClosedDraft {
   file: QueueFile;
   changed: boolean;
 }
 
-export function closeDraft(draft: QueueDraft): Effect.Effect<ClosedDraft, InvariantViolation> {
+function closeDraft(draft: QueueDraft): Effect.Effect<ClosedDraft, InvariantViolation> {
   const changedAt = draft.changedAt;
 
   if (changedAt === undefined) return Effect.succeed({ file: draft.source, changed: false });
@@ -483,7 +487,7 @@ export function closeDraft(draft: QueueDraft): Effect.Effect<ClosedDraft, Invari
   });
 }
 
-export function planShedding(
+function planShedding(
   source: QueueFile,
   file: QueueFile,
   shed: Shedding,
@@ -524,20 +528,47 @@ export function serializedBytes(value: QueueFile | QueueJob | CompletedJob | Jso
   return new TextEncoder().encode(JSON.stringify(value)).byteLength;
 }
 
-export interface BatchResult extends ClosedDraft {
-  results: MutationResult[];
-}
+type ApplyMutation = <K extends MutationKind>(mutation: MutationOf<K>) => ResultOf<K>;
 
-export function applyBatch(
+export type BatchMutation<A> = (apply: ApplyMutation) => A;
+
+export type BatchPlan<A> = {
+  readonly file: QueueFile;
+  readonly results: readonly A[];
+} & ({ readonly changed: false } | { readonly changed: true; readonly body: string });
+
+export const planBatch = Effect.fn(function* <A>(
   source: QueueFile,
-  mutations: readonly QueueMutation[],
+  mutations: readonly BatchMutation<A>[],
   newLeaseToken: () => LeaseToken,
-): Effect.Effect<BatchResult, InvariantViolation> {
-  const draft = openDraft(source, newLeaseToken);
-  const results = mutations.map((mutation) => applyMutation(draft, mutation));
+  maxBytes: number,
+  commitId: CommitId,
+): Effect.fn.Return<BatchPlan<A>, InvariantViolation | QueueTooLarge> {
+  let shed: Shedding | undefined;
 
-  return closeDraft(draft).pipe(Effect.map((closed) => ({ ...closed, results })));
-}
+  while (true) {
+    const draft = openDraft(source, newLeaseToken, shed);
+    const apply: ApplyMutation = (mutation) => applyMutation(draft, mutation);
+    const results = mutations.map((mutation) => mutation(apply));
+    const closed = yield* closeDraft(draft);
+
+    if (!closed.changed) return { file: closed.file, changed: false, results };
+
+    const file = { ...closed.file, commitId };
+    const body = JSON.stringify(file);
+    const overflow = new TextEncoder().encode(body).byteLength - maxBytes;
+
+    if (overflow <= 0) return { file, changed: true, body, results };
+
+    shed = planShedding(source, closed.file, draft.shed, overflow);
+
+    if (!shed) {
+      return yield* new QueueTooLarge({
+        message: `queue exceeds configured MAX_QUEUE_BYTES of ${maxBytes}`,
+      });
+    }
+  }
+});
 
 export function emptyQueue(queue: QueueName, now: Instant): QueueFile {
   return {

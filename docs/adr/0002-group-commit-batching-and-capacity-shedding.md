@@ -8,7 +8,7 @@
 
 ### 1. Type-erased `PendingCommand` closures for heterogeneous batching
 
-Different mutation kinds (`push`, `claim`, `heartbeat`, `complete`) produce different result types, but must share one batch array. `PendingCommand` erases each queued mutation to `apply: (draft, now) => Effect.Effect<void>`: the closure executes `applyMutation` against the draft and returns the effect that resolves its caller's typed `Deferred`, so the typed result never leaves the closure.
+Each mutation kind produces its own result type. `PendingCommand.prepare(now)` captures a mutation and its caller's typed `Deferred` in a closure. `planBatch` gives that closure a typed function for applying the mutation. The closure returns the effect that resolves the `Deferred`, so the batch can hold a single array of delivery effects. The broker runs those effects after it settles the commit.
 
 ### 2. Atomic batch drain and loop termination
 
@@ -25,7 +25,7 @@ In `flushLoop`, draining `pending` and clearing `idle` happen in a single `Ref.m
 
 ### 5. Shedding priority under `MAX_QUEUE_BYTES`
 
-When an applied commit exceeds `MAX_QUEUE_BYTES`, `planShedding` in `src/model.ts` sheds state in strict priority order:
+`planBatch` in `src/model.ts` measures the serialized write, including its commit id. When the write exceeds `MAX_QUEUE_BYTES`, the planner replays the batch, shedding state in priority order:
 
 1. **Oldest completed jobs first.** `draft.completed` is kept append-only in completion order, so slicing from the front drops the oldest retained completions. Completed entries only record finished work for best-effort idempotency, whereas a queue full of completed records must still accept and lease live work.
 2. **New pushes in arrival order, preserving smaller pushes that fit.** Each newly added push is kept while remaining byte room permits it, so a single oversized push is refused with `507 queue_full` without blocking smaller pushes behind it in the same batch.

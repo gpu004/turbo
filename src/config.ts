@@ -6,7 +6,7 @@ function boundedInteger(name: SettingsVar, fallback: number, minimum: number, ma
       Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum, maximum })),
       SchemaTransformation.transform({
         decode: (value) => Number.parseInt(value, 10),
-        encode: (value) => String(value),
+        encode: String,
       }),
     ),
   );

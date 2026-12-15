@@ -1,20 +1,20 @@
 ---
 name: delete-comment
-description: "Audit and eliminate code comments across the repository (or a targeted path): classify each comment as Tautology, Stale, Excuse, or Decision Record; delete tautologies/stale comments, file issues for excuses, move decision records into docs/adr/, and tighten the turbo/no-comments ratchet in .oxlintrc.json. Use for /delete-comment or whenever cleaning up comments or tightening the comment ratchet."
+description: "Audit and eliminate code comments across the repository (or a targeted path): classify each comment as Tautology, Stale, Excuse, or Decision Record; delete tautologies/stale comments, file issues for excuses, move decision records into docs/adr/, and tighten the turbo/no-comments ratchet in oxlint.config.ts. Use for /delete-comment or whenever cleaning up comments or tightening the comment ratchet."
 disable-model-invocation: true
 ---
 
 # Delete comments and tighten the ratchet
 
-Audit every code comment in the target scope (the whole codebase by default, or the files/directories the user names), dispose of every comment properly, and lock the gains into `.oxlintrc.json`'s `turbo/no-comments` ratchet.
+Audit every code comment in the target scope (the whole codebase by default, or the files/directories the user names), dispose of every comment properly, and lock the gains into `oxlint.config.ts`'s `turbo/no-comments` ratchet.
 
 ## 1. Inventory comments in scope
 
-Inspect all non-generated source, test, and config files in scope (in this repo: `src/`, `test/`, `vitest.config.ts`, and `tools/oxlint/turbo/`). Exclude vendored third-party code (`tools/oxlint/anti-slop/**`) and generated files (`worker-configuration.d.ts`).
+Inspect all non-generated source, test, and config files in scope (in this repo: `src/`, `test/`, `vitest.config.ts`, and `tools/oxlint/turbo/`). Exclude generated files such as `worker-configuration.d.ts`.
 
-Ignore machine-read directives that tooling requires:
+Skip directives and safety justifications recognized by the linter:
 - `// @ts-expect-error ...` (TypeScript negative type tests in `test/types.test.ts`)
-- `// SAFETY: ...` or `/* SAFETY: ... */` (required by `anti-slop/require-safety-comment-for-type-assertion` on non-const type assertions)
+- `// SAFETY: ...` or `/* SAFETY: ... */` (documents the invariant behind a type assertion and is exempt from `turbo/no-comments`)
 - `// expect: turbo/<rule>` (fixture markers read by `tools/oxlint/turbo/test.ts`)
 - Shebangs (`#!...`)
 
@@ -41,21 +41,16 @@ If a `SAFETY:` comment spans multiple `//` lines, collapse it into a single `/* 
 
 ## 4. Tighten the `turbo/no-comments` ratchet
 
-`.oxlintrc.json` configures `turbo/no-comments` with a per-file budget map:
+`oxlint.config.ts` configures `turbo/no-comments` with a per-file budget map:
 
-```json
-"turbo/no-comments": [
-  "error",
-  {
-    "maxCommentsByFile": {}
-  }
-]
+```ts
+"turbo/no-comments": ["error", { maxCommentsByFile: {} }],
 ```
 
 - Any file omitted from `maxCommentsByFile` has budget `0` (all non-directive comments are errors).
 - For any file where comments remain after a partial pass, set `maxCommentsByFile["path/to/file.ts"]` to the exact count of remaining non-directive comment tokens — never higher than before.
 - Whenever comments are removed from a ratcheted file, lower its entry to the new count, and delete the entry once it reaches `0`. The rule itself errors if a file drops below its configured budget so the ratchet always tightens.
-- Never add an `.oxlintrc.json` `"off"` override for `turbo/no-comments`; `RULE_OWNERS["no-comments"]` is `[]` and `npm run lint:rules` rejects overrides.
+- Never add an `oxlint.config.ts` `"off"` override for `turbo/no-comments`; `RULE_OWNERS["no-comments"]` is `[]` and `npm run lint:rules` rejects overrides.
 
 ## 5. Verify and report
 
@@ -69,5 +64,5 @@ npm test
 Report back with:
 1. A breakdown of every comment processed by category (Tautology, Stale, Excuse, Decision Record) and file.
 2. Links to any issues filed for Excuses and any ADRs created/updated.
-3. Ratchet changes in `.oxlintrc.json` (previous vs. new budgets).
+3. Ratchet changes in `oxlint.config.ts` (previous vs. new budgets).
 4. Exact lines of code shed in this pass (and remaining comment lines if any ratcheted files remain).

@@ -12,5 +12,5 @@ Cloudflare Workers runtime globals such as `crypto` are not included in Oxlint's
 
 ## Consequences
 
-- Rules catch Workers runtime globals without duplicating ambient global lists in `.oxlintrc.json`.
+- Rules catch Workers runtime globals without duplicating ambient global lists in the Oxlint config.
 - Locally shadowed identifiers with the same name remain allowed.

@@ -1,8 +1,8 @@
 ---------------------------- MODULE QueueBroker ----------------------------
 (***************************************************************************)
-(* The commit protocol in src/broker.ts. A broker keeps a cached snapshot  *)
-(* of the R2 queue object, applies a mutation to it, and writes the result *)
-(* back with a compare-and-set on the etag. If the write fails, it reloads.*)
+(* makeCommitProtocol in src/broker.ts owns the cached R2 snapshot. It asks *)
+(* planBatch in src/model.ts for a write body and replies, then writes the *)
+(* body with a compare-and-set on the etag. On failure it clears the cache. *)
 (*                                                                         *)
 (* Cloudflare routes a queue to one Durable Object, but a restart or a     *)
 (* network partition can briefly leave two instances holding snapshots, so *)
@@ -21,8 +21,8 @@
 (* after another broker wrote on top of it.                                *)
 (*                                                                         *)
 (* Each step commits one mutation. test/model.property.test.ts checks that *)
-(* a group commit gives the same results as applying its mutations one at  *)
-(* a time, which is what makes that simplification sound. FIFO order and  *)
+(* planBatch gives the same results for a group and its mutations applied  *)
+(* one at a time when all fit. FIFO order and                              *)
 (* idempotency keys are also left to the property tests.                   *)
 (* test/broker.test.ts runs the implementation against an in-memory store  *)
 (* with the same compare-and-set rule, including a lost race and a write   *)
@@ -41,8 +41,8 @@
 (* The retained list of completed jobs is not modeled either. It only      *)
 (* changes those replies, and dropping it to fit MAX_QUEUE_BYTES only      *)
 (* turns them into 404s or new jobs. A push refused for size is never      *)
-(* acknowledged, which is the same as `Push` not being taken. Fitting the  *)
-(* batch happens before the write, so the compare-and-set is unchanged.    *)
+(* acknowledged, which is the same as `Push` not being taken. planBatch   *)
+(* fits and serializes the batch before the conditional write.              *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 

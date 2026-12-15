@@ -14,7 +14,7 @@ Each named queue is stored as a single JSON object in Cloudflare R2 (`queues/<na
 
 - `flushLoop` calls `waitForTurn` before draining `pending` so commands arriving during the pacing cooldown coalesce into the next commit batch rather than triggering an extra write.
 - `commitOnce` calls `waitForTurn` before loading and applying the batch so a retry does not stamp leases with a timestamp that a subsequent pacing wait inside `pacedPut` would eat into.
-- `PendingCommand.apply` receives `now` at commit-attempt time rather than request-arrival time because a command may wait a commit interval or more before committing, and a lease must start when it is written.
+- The commit protocol calls `PendingCommand.prepare` with the current time after waiting for the write slot. A command can wait a commit interval or more before a lease starts.
 
 ### 3. Enforce a minimum lease of two commit intervals
 

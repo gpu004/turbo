@@ -35,7 +35,7 @@ Wrangler simulates both R2 and Durable Objects locally.
 
 The Worker and the broker are written with [Effect](https://effect.website). Schemas validate every request and every stored queue. R2, the clock, and id generation are services, so `test/broker.test.ts` runs the commit protocol against an in-memory store.
 
-`npm run lint` uses Oxlint with the vendored anti-slop plugin at `tools/oxlint/anti-slop`, including its Effect rules. See the [upstream record](tools/oxlint/anti-slop/UPSTREAM.md) for its source and local changes.
+`npm run lint` uses [Cloudflare's Oxlint preset](https://github.com/cloudflare/oxlint-config) and its type-aware backend. `oxlint.config.ts` keeps the existing brace, array, numeric literal, and type-import formatting conventions. It disables the React hooks rule because the Worker uses Effect's `use` API, and allows the documented type assertions in the router and RPC modules.
 
 The project rules in `tools/oxlint/turbo` each confine one operation, such as reading the clock or parsing JSON, to the module that owns it. `npm run lint:rules` tests them against the fixtures in `tools/oxlint/turbo/fixtures`.
 

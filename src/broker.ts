@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import {
-  Cause,
+  type Cause,
   Clock,
   Context,
   Data,
@@ -29,23 +29,20 @@ import {
 } from "./domain";
 import { decode, encode, type Encoded } from "./rpc";
 import {
-  applyMutation,
-  closeDraft,
   emptyQueue,
-  openDraft,
   parseQueueFile,
-  planShedding,
+  planBatch,
   publicQueueFile,
   serializedBytes,
+  type BatchMutation,
   type InvariantViolation,
   type MutationKind,
   type MutationOf,
   type PublicQueueFile,
-  type QueueDraft,
   type QueueFile,
   type QueueFileError,
+  type QueueTooLarge,
   type ResultOf,
-  type Shedding,
 } from "./model";
 
 const RETRYABLE_R2_CODE = /\((?:10058|10001|10043|10054)\)\s*$/u;
@@ -63,10 +60,6 @@ function storageFailure(action: string, queue: QueueName, detail: string): Stora
 }
 
 export class Overloaded extends Data.TaggedError("Overloaded")<{
-  readonly message: string;
-}> {}
-
-export class QueueTooLarge extends Data.TaggedError("QueueTooLarge")<{
   readonly message: string;
 }> {}
 
@@ -170,9 +163,8 @@ interface Snapshot {
 }
 
 interface PendingCommand {
-  readonly apply: (draft: QueueDraft, now: Instant) => Effect.Effect<void>;
+  readonly prepare: (now: Instant) => BatchMutation<Effect.Effect<void>>;
   readonly fail: (cause: Cause.Cause<CommitError>) => Effect.Effect<void>;
-  readonly bytes: number;
 }
 
 interface FlushState {
@@ -223,11 +215,9 @@ export class Broker extends Context.Service<
     Effect.gen(function* () {
       const settings = yield* Settings;
       const ids = yield* Ids;
-      const store = yield* QueueStore;
       const background = yield* Background;
+      const commits = yield* makeCommitProtocol;
       const boundQueue = yield* Ref.make(Option.none<QueueName>());
-      const snapshotRef = yield* Ref.make(Option.none<Snapshot>());
-      const lastPutAt = yield* Ref.make(Option.none<number>());
       const flush = yield* Ref.make<FlushState>({ pending: [], pendingBytes: 0, idle: undefined });
 
       const bindQueue = Effect.fn(function* (queue: QueueName) {
@@ -244,138 +234,12 @@ export class Broker extends Context.Service<
         }
       });
 
-      const load = Effect.fn(function* (queue: QueueName, force: boolean) {
-        const cached = yield* Ref.get(snapshotRef);
-
-        if (!force && Option.isSome(cached)) return cached.value;
-
-        const object = yield* store.get(queue);
-
-        const snapshot: Snapshot = Option.isSome(object)
-          ? {
-              file: yield* parseQueueFile(object.value.text, queue),
-              etag: Option.some(object.value.etag),
-            }
-          : { file: emptyQueue(queue, yield* currentInstant), etag: Option.none() };
-
-        yield* Ref.set(snapshotRef, Option.some(snapshot));
-
-        return snapshot;
-      });
-
-      const applyWithinLimit = Effect.fn(function* (
-        snapshot: Snapshot,
-        batch: readonly PendingCommand[],
-        commitId: CommitId,
-      ) {
-        const now = yield* currentInstant;
-        let shed: Shedding | undefined;
-
-        while (true) {
-          const draft = openDraft(snapshot.file, ids.newLeaseToken, shed);
-          const deliveries = batch.map((command) => command.apply(draft, now));
-          const closed = yield* closeDraft(draft);
-          const file = closed.changed ? { ...closed.file, commitId } : closed.file;
-          const overflow = serializedBytes(file) - settings.maxQueueBytes;
-
-          if (!closed.changed || overflow <= 0)
-            return { file, changed: closed.changed, deliveries };
-
-          shed = planShedding(snapshot.file, closed.file, draft.shed, overflow);
-
-          if (!shed) {
-            return yield* new QueueTooLarge({
-              message: `queue exceeds configured MAX_QUEUE_BYTES of ${settings.maxQueueBytes}`,
-            });
-          }
-        }
-      });
-
-      const waitForTurn = Effect.gen(function* () {
-        const last = yield* Ref.get(lastPutAt);
-
-        if (Option.isNone(last)) return;
-
-        const elapsed = (yield* Clock.currentTimeMillis) - last.value;
-
-        if (elapsed < settings.commitIntervalMs) {
-          yield* Effect.sleep(settings.commitIntervalMs - elapsed);
-        }
-      });
-
-      const pacedPut = Effect.fn(function* (
-        queue: QueueName,
-        body: string,
-        etag: Option.Option<string>,
-      ) {
-        yield* waitForTurn;
-        yield* Ref.set(lastPutAt, Option.some(yield* Clock.currentTimeMillis));
-
-        return yield* store.put(queue, body, etag);
-      });
-
-      const commitOnce = Effect.fn(function* (
-        queue: QueueName,
-        batch: readonly PendingCommand[],
-        unconfirmed: Map<CommitId, readonly Effect.Effect<void>[]>,
-      ) {
-        yield* waitForTurn;
-
-        const snapshot = yield* load(queue, false);
-        const landed = snapshot.file.commitId && unconfirmed.get(snapshot.file.commitId);
-
-        if (landed) return landed;
-
-        const commitId = ids.newCommitId();
-        const { file, changed, deliveries } = yield* applyWithinLimit(snapshot, batch, commitId);
-
-        if (!changed) return deliveries;
-
-        const body = JSON.stringify(file);
-
-        const stored = yield* pacedPut(queue, body, snapshot.etag).pipe(
-          Effect.tapError(() =>
-            Effect.sync(() => unconfirmed.set(commitId, deliveries)).pipe(
-              Effect.andThen(Ref.set(snapshotRef, Option.none())),
-            ),
-          ),
-        );
-
-        if (Option.isNone(stored)) {
-          yield* Ref.set(snapshotRef, Option.none());
-
-          return yield* new CompareAndSetConflict({
-            message: `R2 object for queue ${queue} changed during the commit`,
-          });
-        }
-
-        yield* Ref.set(snapshotRef, Option.some({ file, etag: stored }));
-
-        return deliveries;
-      });
-
-      const commit = (queue: QueueName, batch: readonly PendingCommand[]) =>
-        commitOnce(queue, batch, new Map()).pipe(
-          Effect.retry({
-            times: MAX_COMMIT_ATTEMPTS - 1,
-            while: isRetryable,
-            schedule: Schedule.exponential("100 millis").pipe(Schedule.jittered),
-          }),
-          Effect.catchIf(isRetryable, (error) =>
-            Effect.fail(
-              new CommitAttemptsExhausted({
-                message: `queue commit failed after ${MAX_COMMIT_ATTEMPTS} attempts: ${error.message}`,
-              }),
-            ),
-          ),
-        );
-
       const flushLoop = (idle: Deferred.Deferred<void>) =>
         Effect.gen(function* () {
           yield* Effect.sleep(settings.batchWindowMs);
 
           while (true) {
-            yield* waitForTurn;
+            yield* commits.waitForTurn;
 
             const batch = yield* Ref.modify(
               flush,
@@ -391,7 +255,7 @@ export class Broker extends Context.Service<
 
             if (Option.isNone(queue)) return yield* Effect.die("queue broker is not initialized");
 
-            yield* commit(queue.value, batch).pipe(
+            yield* commits.commit(queue.value, batch).pipe(
               Effect.matchCauseEffect({
                 onSuccess: (deliveries) => Effect.all(deliveries, { discard: true }),
                 onFailure: (cause) =>
@@ -412,13 +276,12 @@ export class Broker extends Context.Service<
         const idle = yield* Deferred.make<void>();
 
         const command: PendingCommand = {
-          apply: (draft, now) => {
-            const outcome = applyMutation(draft, mutation(now));
+          prepare: (now) => {
+            const prepared = mutation(now);
 
-            return Deferred.succeed(result, outcome).pipe(Effect.asVoid);
+            return (apply) => Deferred.succeed(result, apply(prepared)).pipe(Effect.asVoid);
           },
           fail: (cause) => Deferred.failCause(result, cause).pipe(Effect.asVoid),
-          bytes,
         };
 
         const queued = yield* Ref.modify(
@@ -498,14 +361,129 @@ export class Broker extends Context.Service<
 
           if (idle) yield* Deferred.await(idle);
 
-          const snapshot = yield* load(queue, true);
-
-          return publicQueueFile(snapshot.file);
+          return yield* commits.inspect(queue);
         }),
       };
     }),
   );
 }
+
+const makeCommitProtocol = Effect.gen(function* () {
+  const settings = yield* Settings;
+  const ids = yield* Ids;
+  const store = yield* QueueStore;
+  const snapshotRef = yield* Ref.make(Option.none<Snapshot>());
+  const lastPutAt = yield* Ref.make(Option.none<number>());
+
+  const reload = Effect.fn(function* (queue: QueueName) {
+    const object = yield* store.get(queue);
+
+    const snapshot: Snapshot = Option.isSome(object)
+      ? {
+          file: yield* parseQueueFile(object.value.text, queue),
+          etag: Option.some(object.value.etag),
+        }
+      : { file: emptyQueue(queue, yield* currentInstant), etag: Option.none() };
+
+    yield* Ref.set(snapshotRef, Option.some(snapshot));
+
+    return snapshot;
+  });
+
+  const waitForTurn = Effect.gen(function* () {
+    const last = yield* Ref.get(lastPutAt);
+
+    if (Option.isNone(last)) return;
+
+    const elapsed = (yield* Clock.currentTimeMillis) - last.value;
+
+    if (elapsed < settings.commitIntervalMs) {
+      yield* Effect.sleep(settings.commitIntervalMs - elapsed);
+    }
+  });
+
+  const pacedPut = Effect.fn(function* (
+    queue: QueueName,
+    body: string,
+    etag: Option.Option<string>,
+  ) {
+    yield* waitForTurn;
+    yield* Ref.set(lastPutAt, Option.some(yield* Clock.currentTimeMillis));
+
+    return yield* store.put(queue, body, etag);
+  });
+
+  const commitOnce = Effect.fn(function* (
+    queue: QueueName,
+    batch: readonly PendingCommand[],
+    unconfirmed: Map<CommitId, readonly Effect.Effect<void>[]>,
+  ) {
+    yield* waitForTurn;
+
+    const cached = yield* Ref.get(snapshotRef);
+    const snapshot = Option.isSome(cached) ? cached.value : yield* reload(queue);
+    const landed = snapshot.file.commitId && unconfirmed.get(snapshot.file.commitId);
+
+    if (landed) return landed;
+
+    const commitId = ids.newCommitId();
+    const now = yield* currentInstant;
+
+    const plan = yield* planBatch(
+      snapshot.file,
+      batch.map((command) => command.prepare(now)),
+      ids.newLeaseToken,
+      settings.maxQueueBytes,
+      commitId,
+    );
+
+    if (!plan.changed) return plan.results;
+
+    const stored = yield* pacedPut(queue, plan.body, snapshot.etag).pipe(
+      Effect.tapError(() =>
+        Effect.sync(() => unconfirmed.set(commitId, plan.results)).pipe(
+          Effect.andThen(Ref.set(snapshotRef, Option.none())),
+        ),
+      ),
+    );
+
+    if (Option.isNone(stored)) {
+      yield* Ref.set(snapshotRef, Option.none());
+
+      return yield* new CompareAndSetConflict({
+        message: `R2 object for queue ${queue} changed during the commit`,
+      });
+    }
+
+    yield* Ref.set(snapshotRef, Option.some({ file: plan.file, etag: stored }));
+
+    return plan.results;
+  });
+
+  const commit = (queue: QueueName, batch: readonly PendingCommand[]) =>
+    commitOnce(queue, batch, new Map()).pipe(
+      Effect.retry({
+        times: MAX_COMMIT_ATTEMPTS - 1,
+        while: isRetryable,
+        schedule: Schedule.exponential("100 millis").pipe(Schedule.jittered),
+      }),
+      Effect.catchIf(isRetryable, (error) =>
+        Effect.fail(
+          new CommitAttemptsExhausted({
+            message: `queue commit failed after ${MAX_COMMIT_ATTEMPTS} attempts: ${error.message}`,
+          }),
+        ),
+      ),
+    );
+
+  const inspect = Effect.fn(function* (queue: QueueName) {
+    const snapshot = yield* reload(queue);
+
+    return publicQueueFile(snapshot.file);
+  });
+
+  return { waitForTurn, commit, inspect };
+});
 
 export class QueueBroker extends DurableObject<Env> {
   private readonly runtime: ManagedRuntime.ManagedRuntime<Broker, never>;
