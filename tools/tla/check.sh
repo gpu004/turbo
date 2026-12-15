@@ -8,8 +8,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-version=1.8.0
-sha256=fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+version=1.7.4
+sha256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 jar="${TLA2TOOLS_JAR:-.cache/tla2tools-$version.jar}"
 
 if [[ ! -f "$jar" ]]; then
@@ -23,7 +23,7 @@ meta="$(mktemp -d)"
 trap 'rm -rf "$meta"' EXIT
 
 tlc() {
-  java -Xmx2g -cp "$jar" tlc2.TLC -workers auto -deadlock -noGenerateSpecTE \
+  java -Xmx2g -cp "$jar" tlc2.TLC -workers auto -deadlock \
     -metadir "$meta/$1" -config "spec/$1" spec/QueueBroker.tla
 }
 
