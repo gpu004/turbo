@@ -6,7 +6,12 @@ export default defineConfig({
     cloudflareTest({
       wrangler: { configPath: "./wrangler.jsonc" },
       miniflare: {
-        bindings: { QUEUE_BATCH_WINDOW_MS: "100", QUEUE_COMMIT_INTERVAL_MS: "0" },
+        bindings: {
+          QUEUE_BATCH_WINDOW_MS: "100",
+          QUEUE_COMMIT_INTERVAL_MS: "0",
+          MAX_QUEUE_BYTES: "4096",
+          MAX_REQUEST_BYTES: "8192",
+        },
       },
     }),
   ],

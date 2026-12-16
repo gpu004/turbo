@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "queue": "v1",
+  "broker": { "kind": "durable-object", "name": "v1" },
+  "revision": 2,
+  "updatedAt": "2026-08-31T12:00:01.000Z",
+  "commitId": "commit-2",
+  "jobs": [
+    {
+      "id": "job-1",
+      "payload": { "namespace": "42", "walSequence": 9001 },
+      "enqueuedAt": "2026-08-31T12:00:00.000Z",
+      "attempts": 0,
+      "state": "pending",
+      "idempotencyKey": "key-1"
+    },
+    {
+      "id": "job-2",
+      "payload": null,
+      "enqueuedAt": "2026-08-31T12:00:01.000Z",
+      "attempts": 0,
+      "state": "pending"
+    }
+  ]
+}

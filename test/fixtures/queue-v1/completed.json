@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "queue": "v1",
+  "broker": { "kind": "durable-object", "name": "v1" },
+  "revision": 4,
+  "updatedAt": "2026-08-31T12:01:30.000Z",
+  "commitId": "commit-4",
+  "jobs": [
+    {
+      "id": "job-2",
+      "payload": null,
+      "enqueuedAt": "2026-08-31T12:00:01.000Z",
+      "attempts": 0,
+      "state": "pending"
+    }
+  ],
+  "completed": [
+    {
+      "jobId": "job-1",
+      "leaseToken": "lease-1",
+      "completedAt": "2026-08-31T12:01:30.000Z",
+      "expiresAt": "2026-08-31T13:01:30.000Z",
+      "idempotencyKey": "key-1"
+    }
+  ]
+}

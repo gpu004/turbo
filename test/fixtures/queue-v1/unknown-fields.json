@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "queue": "v1",
+  "broker": { "kind": "durable-object", "name": "v1", "region": "eu" },
+  "revision": 6,
+  "updatedAt": "2026-08-31T12:01:00.000Z",
+  "commitId": "commit-6",
+  "shard": { "index": 2, "of": 4 },
+  "jobs": [
+    {
+      "id": "job-1",
+      "payload": 1,
+      "enqueuedAt": "2026-08-31T12:00:00.000Z",
+      "attempts": 1,
+      "state": "leased",
+      "priority": 7,
+      "lease": {
+        "token": "lease-1",
+        "workerId": "worker-1",
+        "heartbeatAt": "2026-08-31T12:01:00.000Z",
+        "expiresAt": "2026-08-31T12:02:00.000Z",
+        "zone": "eu-west"
+      }
+    },
+    {
+      "id": "job-2",
+      "payload": 2,
+      "enqueuedAt": "2026-08-31T12:00:01.000Z",
+      "attempts": 0,
+      "state": "pending",
+      "tags": ["a", null]
+    }
+  ],
+  "completed": [
+    {
+      "jobId": "job-0",
+      "leaseToken": "lease-0",
+      "completedAt": "2026-08-31T12:00:30.000Z",
+      "expiresAt": "2026-08-31T13:00:30.000Z",
+      "outcome": "ok"
+    }
+  ]
+}

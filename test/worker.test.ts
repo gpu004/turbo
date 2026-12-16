@@ -1,6 +1,8 @@
 import { env, exports } from "cloudflare:workers";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { JsonValue } from "../src/domain";
+import worker from "../src/index";
+import leased from "./fixtures/queue-v1/leased.json";
 
 describe("queue Worker", () => {
   beforeAll(async () => {
@@ -114,10 +116,6 @@ describe("queue Worker", () => {
     });
 
     expect(forged.status).toBe(409);
-
-    const unknown = await post("/queues/retained/jobs/never-existed/complete", { leaseToken });
-    expect(unknown.status).toBe(404);
-    await expect(unknown.json()).resolves.toMatchObject({ error: { code: "job_not_found" } });
   });
 
   it("returns a lease token only to the worker that holds it", async () => {
@@ -142,30 +140,143 @@ describe("queue Worker", () => {
     expect(text).not.toContain(leasedToken);
     expect(text).not.toContain(doneToken);
   });
-
-  it("validates request bodies at the JSON boundary", async () => {
-    const missingPayload = await post("/queues/validation/jobs", {});
-    expect(missingPayload.status).toBe(400);
-    await expect(missingPayload.json()).resolves.toMatchObject({
-      error: { code: "invalid_body", message: "payload is required" },
-    });
-
-    const nullPayload = await post("/queues/validation/jobs", { payload: null });
-    expect(nullPayload.status).toBe(201);
-
-    const invalidMaxJobs = await post("/queues/validation/claims", {
-      workerId: "worker",
-      maxJobs: null,
-    });
-
-    expect(invalidMaxJobs.status).toBe(400);
-    await expect(invalidMaxJobs.json()).resolves.toMatchObject({
-      error: { code: "invalid_body", message: "maxJobs must be an integer from 1 to 100" },
-    });
-  });
 });
 
 describe("queue Worker failures", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["/queues/%zz/jobs", "{}", "invalid_path"],
+    ["/queues/-q/jobs", "{}", "invalid_queue"],
+    ["/queues/q/jobs", null, "invalid_json"],
+    ["/queues/q/jobs", "{", "invalid_json"],
+    ["/queues/q/jobs", "[]", "invalid_body"],
+    ["/queues/q/jobs", "{}", "invalid_body", "payload is required"],
+    [
+      "/queues/q/claims",
+      '{"workerId":"w","maxJobs":null}',
+      "invalid_body",
+      "maxJobs must be an integer from 1 to 100",
+    ],
+    [
+      "/queues/q/jobs",
+      JSON.stringify({ payload: null, idempotencyKey: "k".repeat(201) }),
+      "invalid_idempotency_key",
+    ],
+  ])("answers 400 to %s with body %s: %s", async (path, body, code, message?: string) => {
+    const error = await expectError(await send(path, body), 400, code);
+
+    if (message) expect(error.message).toBe(message);
+  });
+
+  it("answers 404 to an unknown route", async () => {
+    await expectError(await send("/queues/q/unknown", "{}"), 404, "not_found");
+  });
+
+  it.each([
+    ["8192", 400, "invalid_body"],
+    ["8193", 413, "body_too_large"],
+  ])("answers a declared length of %s bytes with %d %s", async (length, status, code) => {
+    const response = await send("/queues/q/jobs", "{}", { "content-length": length });
+
+    await expectError(response, status, code);
+  });
+
+  it.each([
+    [8_192, 400, "invalid_json"],
+    [8_193, 413, "body_too_large"],
+  ])("answers a streamed body of %d bytes with %d %s", async (bytes, status, code) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(4_096));
+        controller.enqueue(new Uint8Array(bytes - 4_096));
+        controller.close();
+      },
+    });
+
+    await expectError(await send("/queues/q/jobs", body), status, code);
+  });
+
+  it.each([
+    ["job-1/heartbeat", "lease-1", 409, "lease_expired"],
+    ["job-1/complete", "forged", 409, "lease_mismatch"],
+    ["job-2/heartbeat", "lease-1", 404, "job_not_found"],
+    ["job-3/complete", "lease-1", 404, "job_not_found"],
+  ])("answers %s with %s: %d %s", async (action, leaseToken, status, code) => {
+    await env.QUEUE_BUCKET.put("queues/v1/queue.json", JSON.stringify(leased));
+
+    await expectError(await post(`/queues/v1/jobs/${action}`, { leaseToken }), status, code);
+  });
+
+  it("answers 507 to a push that does not fit within MAX_QUEUE_BYTES", async () => {
+    const response = await post("/queues/full/jobs", { payload: "x".repeat(5_000) });
+
+    await expectError(response, 507, "queue_full");
+  });
+
+  it("answers 503 to a push when the payloads waiting with it exceed MAX_QUEUE_BYTES", async () => {
+    const writing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const put = env.QUEUE_BUCKET.put.bind(env.QUEUE_BUCKET);
+
+    vi.spyOn(env.QUEUE_BUCKET, "put").mockImplementationOnce(async (...args) => {
+      writing.resolve();
+      await release.promise;
+
+      return put(...args);
+    });
+
+    const committing = post("/queues/busy/jobs", { payload: null });
+    await writing.promise;
+
+    const waiting = [1, 2].map(() => post("/queues/busy/jobs", { payload: "x".repeat(3_000) }));
+    const refused = await Promise.race(waiting);
+    release.resolve();
+
+    const settled = await Promise.all([committing, ...waiting]);
+
+    expect(settled.map(({ status }) => status).toSorted((a, b) => a - b)).toEqual([201, 201, 503]);
+    expect(refused.headers.get("retry-after")).toBe("1");
+    await expectError(refused, 503, "overloaded");
+  });
+
+  it.each([
+    ["jobs", { payload: null }],
+    ["claims", { workerId: "worker" }],
+    ["jobs/job-1/heartbeat", { leaseToken: "lease-1" }],
+    ["jobs/job-1/complete", { leaseToken: "lease-1" }],
+  ])("answers 503 to %s after five failed reads", async (action, body) => {
+    const get = vi
+      .spyOn(env.QUEUE_BUCKET, "get")
+      .mockRejectedValue(new Error("get: internal error (10001)"));
+
+    const response = await post(`/queues/unreadable/${action}`, body);
+
+    expect(get).toHaveBeenCalledTimes(5);
+    expect(response.headers.get("retry-after")).toBe("1");
+    await expectError(response, 503, "storage_unavailable");
+  });
+
+  it("answers 503 after five failed writes, to be retried after the commit interval", async () => {
+    const put = vi
+      .spyOn(env.QUEUE_BUCKET, "put")
+      .mockRejectedValue(new Error("put: too many requests (10058)"));
+
+    const response = await worker.fetch(
+      new Request("https://queue.test/queues/failing/jobs", {
+        method: "POST",
+        body: '{"payload":null}',
+      }),
+      Object.assign({}, env, { QUEUE_COMMIT_INTERVAL_MS: "2500" }),
+    );
+
+    expect(put).toHaveBeenCalledTimes(5);
+    expect(response.headers.get("retry-after")).toBe("3");
+    await expectError(response, 503, "storage_unavailable");
+  });
+
   it("answers 500 without details when the stored queue is corrupt", async () => {
     await env.QUEUE_BUCKET.put("queues/corrupt/queue.json", "not json");
 
@@ -183,11 +294,27 @@ function post(
   body: JsonValue,
   headers: Record<string, string> = {},
 ): Promise<Response> {
-  return exports.default.fetch(`https://queue.test${path}`, {
-    method: "POST",
-    headers: { "content-type": "application/json", ...headers },
-    body: JSON.stringify(body),
-  });
+  return send(path, JSON.stringify(body), { "content-type": "application/json", ...headers });
+}
+
+function send(
+  path: string,
+  body: BodyInit | null,
+  headers: Record<string, string> = {},
+): Promise<Response> {
+  return exports.default.fetch(`https://queue.test${path}`, { method: "POST", headers, body });
+}
+
+async function expectError(
+  response: Response,
+  status: number,
+  code: string,
+): Promise<ErrorResponse["error"]> {
+  const { error } = await response.json<ErrorResponse>();
+
+  expect({ status: response.status, code: error.code }).toEqual({ status, code });
+
+  return error;
 }
 
 async function claimOne(queue: string): Promise<string> {
@@ -206,4 +333,8 @@ interface PushResponse {
 
 interface ClaimResponse {
   jobs: Array<{ id: string; lease?: { token: string } }>;
+}
+
+interface ErrorResponse {
+  error: { code: string; message: string };
 }

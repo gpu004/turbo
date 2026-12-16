@@ -43,6 +43,14 @@ describe("queue file parser", () => {
     );
   });
 
+  it("reports a file of another version as incompatible, not malformed", () => {
+    const file = { ...emptyQueue(Q, NOW), version: 2 };
+
+    expect(() => Effect.runSync(parseQueueFile(JSON.stringify(file), Q))).toThrow(
+      "R2 object for queue indexing has an incompatible format",
+    );
+  });
+
   it("rejects invalid JSON and malformed queue files", () => {
     expect(() => Effect.runSync(parseQueueFile("not json", Q))).toThrow(
       "R2 object for queue indexing is malformed",
@@ -50,13 +58,6 @@ describe("queue file parser", () => {
     expect(() =>
       Effect.runSync(parseQueueFile('{"version":1,"queue":"indexing","jobs":"x"}', Q)),
     ).toThrow("R2 object for queue indexing is malformed");
-  });
-
-  it("keeps fields a newer broker added", () => {
-    const job = { id: "j", payload: null, enqueuedAt: NOW, attempts: 0, state: "pending", tier: 2 };
-    const file = { ...emptyQueue(Q, NOW), shard: "eu", jobs: [job] };
-
-    expect(Effect.runSync(parseQueueFile(JSON.stringify(file), Q))).toEqual(file);
   });
 
   it("rejects a leased job without a lease", () => {

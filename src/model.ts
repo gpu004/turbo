@@ -77,8 +77,28 @@ export interface PublicQueueFile extends Omit<QueueFile, "jobs" | "completed"> {
   readonly completed?: readonly PublicCompletedJob[];
 }
 
-function storedStruct<const Fields extends Schema.Struct.Fields>(fields: Fields) {
-  return Schema.StructWithRest(Schema.Struct(fields), [Schema.Record(Schema.String, JsonValue)]);
+type ClosedObject<T> = [JsonValue] extends [T]
+  ? never
+  : T extends string | number | boolean | null | undefined
+    ? never
+    : T extends readonly (infer Item)[]
+      ? ClosedObject<Item>
+      : string extends keyof T
+        ? ClosedObject<T[string & keyof T]>
+        : T;
+
+type OpenFields<Fields extends Schema.Struct.Fields> = {
+  readonly [K in keyof Fields]: [ClosedObject<Fields[K]["Type"]>] extends [never]
+    ? unknown
+    : "Build this object with storedStruct, or its unknown fields are lost on a rewrite";
+};
+
+export function storedStruct<const Fields extends Schema.Struct.Fields>(
+  fields: Fields & OpenFields<Fields>,
+) {
+  return Schema.StructWithRest(Schema.Struct<Fields>(fields), [
+    Schema.Record(Schema.String, JsonValue),
+  ]);
 }
 
 const LeaseSchema = storedStruct({

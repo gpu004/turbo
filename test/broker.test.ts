@@ -1,13 +1,11 @@
-import { Clock, Effect, Exit, Layer, Option } from "effect";
+import { Effect, Exit, Layer } from "effect";
 import { describe, expect, it } from "vitest";
 import {
   Background,
   Broker,
   CommitAttemptsExhausted,
   Overloaded,
-  QueueStore,
   StorageFailure,
-  type StoredQueue,
 } from "../src/broker";
 import { Settings, type SettingsEnv } from "../src/config";
 import {
@@ -23,75 +21,12 @@ import {
   QueueName,
   WorkerId,
 } from "../src/domain";
-import { emptyQueue, parseQueueFile, type QueueFile } from "../src/model";
+import { emptyQueue } from "../src/model";
+import { memoryStore, type MemoryStore } from "./memory-store";
 
 const Q = QueueName.make("broker");
 
 const NOW = Instant.make("2026-08-31T12:00:00.000Z");
-
-interface MemoryStore {
-  readonly layer: Layer.Layer<QueueStore>;
-  readonly puts: () => number;
-  readonly putTimes: () => readonly number[];
-  readonly file: () => QueueFile | undefined;
-}
-
-type PutFailure = (put: number) => { readonly landed: boolean; readonly code: number } | undefined;
-
-function memoryStore(
-  beforePut: (write: (file: QueueFile) => void) => void = () => {},
-  failPut: PutFailure = () => undefined,
-): MemoryStore {
-  let object: StoredQueue | undefined;
-  let version = 0;
-  let puts = 0;
-  const putTimes: number[] = [];
-
-  const write = (file: QueueFile): void => {
-    version += 1;
-    object = { text: JSON.stringify(file), etag: `etag-${version}` };
-  };
-
-  const layer = Layer.succeed(QueueStore, {
-    get: () => Effect.sync(() => Option.fromNullishOr(object)),
-    put: (_queue, body, etag) =>
-      Effect.gen(function* () {
-        puts += 1;
-        putTimes.push(yield* Clock.currentTimeMillis);
-        beforePut(write);
-
-        const failure = failPut(puts);
-
-        const error = new StorageFailure({
-          message: `put failed: R2 error (${failure?.code})`,
-          retryable: [10058, 10001, 10043, 10054].includes(failure?.code ?? 0),
-        });
-
-        if (failure && !failure.landed) return yield* error;
-
-        const matches = Option.match(etag, {
-          onNone: () => object === undefined,
-          onSome: (expected) => object?.etag === expected,
-        });
-
-        if (!matches) return Option.none();
-
-        version += 1;
-        object = { text: body, etag: `etag-${version}` };
-
-        if (failure) return yield* error;
-
-        return Option.some(object.etag);
-      }),
-  });
-
-  return {
-    layer,
-    puts: () => puts,
-    putTimes: () => putTimes,
-    file: () => (object ? Effect.runSync(parseQueueFile(object.text, Q)) : undefined),
-  };
-}
 
 function sequentialIds(): Layer.Layer<Ids> {
   let issued = 0;
@@ -152,8 +87,8 @@ describe("queue broker", () => {
 
     expect(Exit.isSuccess(exit)).toBe(true);
     expect(store.puts()).toBe(1);
-    expect(store.file()?.revision).toBe(1);
-    expect(store.file()?.jobs).toHaveLength(2);
+    expect(store.file(Q)?.revision).toBe(1);
+    expect(store.file(Q)?.jobs).toHaveLength(2);
   });
 
   it("reloads and reapplies the batch when another writer wins the compare-and-set", async () => {
@@ -187,8 +122,8 @@ describe("queue broker", () => {
 
     expect(Exit.isSuccess(exit)).toBe(true);
     expect(store.puts()).toBe(2);
-    expect(store.file()?.revision).toBe(2);
-    expect(store.file()?.jobs.map((job) => job.id)).toEqual(["other", "job-1"]);
+    expect(store.file(Q)?.revision).toBe(2);
+    expect(store.file(Q)?.jobs.map((job) => job.id)).toEqual(["other", "job-1"]);
   });
 
   it("fails every command in the batch after five lost compare-and-sets", async () => {
@@ -245,7 +180,7 @@ describe("queue broker", () => {
       ]),
     );
     expect(store.puts()).toBe(1);
-    expect(store.file()?.jobs.map((job) => job.payload)).toEqual([{ n: 1 }, { n: 3 }]);
+    expect(store.file(Q)?.jobs.map((job) => job.payload)).toEqual([{ n: 1 }, { n: 3 }]);
   });
 
   it("evicts the oldest completed jobs to make room for new work", async () => {
@@ -281,7 +216,7 @@ describe("queue broker", () => {
       }),
     );
 
-    const completed = store.file()?.completed?.map((job) => job.idempotencyKey) ?? [];
+    const completed = store.file(Q)?.completed?.map((job) => job.idempotencyKey) ?? [];
 
     expect(completed.length).toBeGreaterThan(0);
     expect(completed.length).toBeLessThan(4);
@@ -329,7 +264,7 @@ describe("queue broker", () => {
 
     expect(exit.value.pushed.length).toBeGreaterThan(1);
     expect(exit.value.drained).toEqual(exit.value.pushed);
-    expect(store.file()?.jobs).toEqual([]);
+    expect(store.file(Q)?.jobs).toEqual([]);
   });
 
   it("waits QUEUE_COMMIT_INTERVAL_MS between writes and batches what arrives meanwhile", async () => {
@@ -357,12 +292,12 @@ describe("queue broker", () => {
     expect(Exit.isSuccess(exit)).toBe(true);
     expect(store.puts()).toBe(2);
     expect(second - first).toBeGreaterThanOrEqual(295);
-    expect(store.file()?.jobs).toHaveLength(3);
+    expect(store.file(Q)?.jobs).toHaveLength(3);
   });
 
   it("retries a write that R2 rejects with a retryable error", async () => {
     const store = memoryStore(undefined, (put) =>
-      put === 1 ? { landed: false, code: 10058 } : undefined,
+      put === 1 ? { landed: false, retryable: true } : undefined,
     );
 
     const exit = await runBroker(
@@ -372,12 +307,12 @@ describe("queue broker", () => {
 
     expect(exit).toEqual(Exit.succeed(expect.objectContaining({ ok: true, duplicate: false })));
     expect(store.puts()).toBe(2);
-    expect(store.file()?.jobs).toHaveLength(1);
+    expect(store.file(Q)?.jobs).toHaveLength(1);
   });
 
   it("delivers a write that landed although R2 reported an error, without applying it twice", async () => {
     const store = memoryStore(undefined, (put) =>
-      put === 1 ? { landed: true, code: 10001 } : undefined,
+      put === 1 ? { landed: true, retryable: true } : undefined,
     );
 
     const exit = await runBroker(
@@ -396,12 +331,12 @@ describe("queue broker", () => {
       ]),
     );
     expect(store.puts()).toBe(1);
-    expect(store.file()?.revision).toBe(1);
-    expect(store.file()?.jobs.map((job) => job.id)).toEqual(["job-1", "job-2"]);
+    expect(store.file(Q)?.revision).toBe(1);
+    expect(store.file(Q)?.jobs.map((job) => job.id)).toEqual(["job-1", "job-2"]);
   });
 
   it("does not retry an R2 error that will not go away", async () => {
-    const store = memoryStore(undefined, () => ({ landed: false, code: 10007 }));
+    const store = memoryStore(undefined, () => ({ landed: false, retryable: false }));
 
     const exit = await runBroker(
       store,
@@ -437,7 +372,7 @@ describe("queue broker", () => {
         expect.any(Overloaded),
       ]),
     );
-    expect(store.file()?.jobs).toHaveLength(1);
+    expect(store.file(Q)?.jobs).toHaveLength(1);
   });
 
   it("starts a lease when its commit is written, not when the claim arrived", async () => {
@@ -484,6 +419,32 @@ describe("queue broker", () => {
 
     expect(exit).toEqual(
       Exit.succeed([expect.objectContaining({ ok: true }), expect.any(Overloaded)]),
+    );
+  });
+
+  it("does not count payloads that already left the queue of waiting mutations", async () => {
+    const key = IdempotencyKey.make("key");
+
+    const exit = await runBroker(
+      memoryStore(),
+      Broker.use(
+        Effect.fn(function* (broker) {
+          yield* broker.push(Q, "x".repeat(600), key);
+
+          return yield* Effect.all(
+            [broker.claim(Q, WorkerId.make("w"), 1), broker.push(Q, "x".repeat(600), key)],
+            { concurrency: "unbounded" },
+          );
+        }),
+      ),
+      { MAX_QUEUE_BYTES: "1024", QUEUE_COMMIT_INTERVAL_MS: "100" },
+    );
+
+    expect(exit).toEqual(
+      Exit.succeed([
+        expect.objectContaining({ ok: true, kind: "claim" }),
+        expect.objectContaining({ ok: true, duplicate: true }),
+      ]),
     );
   });
 

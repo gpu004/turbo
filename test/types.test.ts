@@ -1,10 +1,11 @@
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import { describe, expectTypeOf, it } from "vitest";
 import { CommitId, Instant, JobId, LeaseToken, QueueName, WorkerId } from "../src/domain";
 import {
   emptyQueue,
   planBatch,
   publicJob,
+  storedStruct,
   type BatchMutation,
   type CompletedJob,
   type LeasedJob,
@@ -145,6 +146,26 @@ describe("compile-time guarantees", () => {
     const leaked: PublicCompletedJob = completed;
 
     expectTypeOf(leaked).toEqualTypeOf(shown);
+  });
+
+  it("refuses a stored object that would drop unknown fields, wherever it is nested", () => {
+    const open = storedStruct({ known: Schema.String });
+    const closed = Schema.Struct({ known: Schema.String });
+
+    storedStruct({
+      one: open,
+      optional: Schema.optionalKey(Schema.Array(Schema.Union([open, Schema.Null]))),
+      record: Schema.Record(Schema.String, open),
+    });
+
+    storedStruct({
+      // @ts-expect-error the field is a plain struct
+      one: closed,
+      // @ts-expect-error the items are plain structs
+      optional: Schema.optionalKey(Schema.Array(Schema.Union([open, closed]))),
+      // @ts-expect-error the values are plain structs
+      record: Schema.Record(Schema.String, closed),
+    });
   });
 
   it("only exposes route params the pattern captures", () => {
