@@ -7,7 +7,7 @@
   "scripts": {
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
-    "lint": "oxlint src test vitest.config.ts",
+    "lint": "npm run types && oxlint . --deny-warnings --disable-nested-config --ignore-pattern \"tools/oxlint/turbo/fixtures/**\"",
     "lint:rules": "node tools/oxlint/turbo/test.ts",
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",

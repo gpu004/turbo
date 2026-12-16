@@ -3,8 +3,12 @@
 /** banned jsdoc comment */ // expect: turbo/no-comments
 // eslint-disable-next-line // expect: turbo/no-comments
 
-// @ts-expect-error allowed compiler directive
+// @ts-expect-error outside test/types.test.ts // expect: turbo/no-comments
 export const expectedError: number = "not a number";
+
+/* SAFETY: no cover for a compiler directive // expect: turbo/no-comments
+   @ts-expect-error hidden in a block */
+export const hiddenError: number = "not a number";
 
 // SAFETY: allowed single-line safety justification
 export const singleSafety = "ok" as unknown as string;

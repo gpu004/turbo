@@ -26,11 +26,8 @@ jobs:
 
       - run: npm ci
 
-      # worker-configuration.d.ts is generated from wrangler.jsonc and not committed.
-      - run: npm run types
-
-      # Lint, the turbo lint rules' own tests, formatting, Wrangler dry run,
-      # and tsc, which also enforces the @ts-expect-error cases in test/types.test.ts.
+      # Generated Worker types, lint, the turbo lint rules' own tests, formatting, Wrangler
+      # dry run, and tsc, which also enforces the @ts-expect-error cases in test/types.test.ts.
       - run: npm run check
 
       # Unit, property, and Worker integration tests.

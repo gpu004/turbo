@@ -2,7 +2,7 @@
 
 ## Context
 
-The HTTP Worker (`src/index.ts`) calls methods on `QueueBroker` (`src/broker.ts`) over Cloudflare Workers Durable Object RPC, and returns job state across both public (`GET /queues/:queue`, duplicate `POST /queues/:queue/jobs`) and lease-holder (`POST /queues/:queue/claims`, `POST /queues/:queue/jobs/:jobId/heartbeat`) endpoints.
+The HTTP Worker (`src/index.ts`) reaches `QueueBroker` (`src/broker.ts`) only through `src/broker-client.ts`, which makes the Cloudflare Workers Durable Object RPC calls. The Worker returns job state across both public (`GET /queues/:queue`, duplicate `POST /queues/:queue/jobs`) and lease-holder (`POST /queues/:queue/claims`, `POST /queues/:queue/jobs/:jobId/heartbeat`) endpoints.
 
 ## Decisions
 

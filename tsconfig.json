@@ -1,5 +1,6 @@
 {
   "compilerOptions": {
+    "allowImportingTsExtensions": true,
     "allowJs": false,
     "exactOptionalPropertyTypes": true,
     "forceConsistentCasingInFileNames": true,
@@ -15,5 +16,6 @@
     "strict": true,
     "types": ["./worker-configuration.d.ts", "@cloudflare/vitest-plugin/types", "node"]
   },
-  "include": ["src", "test", "oxlint.config.ts", "vitest.config.ts"]
+  "include": ["**/*"],
+  "exclude": ["node_modules", "tools/oxlint/turbo/fixtures"]
 }

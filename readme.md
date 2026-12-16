@@ -31,11 +31,9 @@ R2 accepts about one write per second to the same key, so the broker writes a qu
 ## Run it locally
 
 ```sh
-npm install
-npm run types
+npm ci
+npm run check
 npm test
-npm run lint
-npm run format:check
 npm run dev
 ```
 
@@ -43,11 +41,13 @@ Wrangler simulates both R2 and Durable Objects locally.
 
 The Worker and the broker are written with [Effect](https://effect.website). Schemas validate every request and every stored queue. R2, the clock, and id generation are services, so `test/broker.test.ts` runs the commit protocol against an in-memory store.
 
-`npm run lint` uses [Cloudflare's Oxlint preset](https://github.com/cloudflare/oxlint-config) and its type-aware backend. `oxlint.config.ts` keeps the existing brace, array, numeric literal, and type-import formatting conventions. It disables the React hooks rule because the Worker uses Effect's `use` API, and allows the documented type assertions in the router and RPC modules.
+`npm run lint` uses [Cloudflare's Oxlint preset](https://github.com/cloudflare/oxlint-config) and its type-aware backend. `oxlint.config.ts` keeps the existing brace, array, numeric literal, and type-import formatting conventions. It disables the React hooks rule because the Worker uses Effect's `use` API, and allows unsafe type assertions only in the router and RPC modules. Every type assertion except `as const` needs a `SAFETY:` comment.
 
-The project rules in `tools/oxlint/turbo` each confine one operation, such as reading the clock or parsing JSON, to the module that owns it. `npm run lint:rules` tests them against the fixtures in `tools/oxlint/turbo/fixtures`.
+The project rules in `tools/oxlint/turbo` each confine one operation, such as reading the clock or parsing JSON, to the module that owns it. `npm run lint:rules` tests them against the fixtures in `tools/oxlint/turbo/fixtures` and tests that the settings in `oxlint.config.ts` take effect.
 
-`npm run format` formats files with Oxfmt. `npm run format:check` checks formatting without changing files. `npm run check` runs linting, the lint-rule tests, formatting checks, a Wrangler dry run, and TypeScript checking.
+Inline lint-disable comments are not allowed. `npm run lint:rules` finds them by running Oxlint with every rule off and reporting unused directives, which no directive can hide. `@ts-ignore` and `@ts-nocheck` are banned, and `@ts-expect-error` is allowed only in `test/types.test.ts`.
+
+`npm run format` formats files with Oxfmt. `npm run format:check` checks formatting without changing files. `npm run check` generates the Worker types from `wrangler.jsonc`, then runs linting, the lint-rule tests, formatting checks, a Wrangler dry run, and TypeScript checking.
 
 `npm run verify:tla` model-checks the broker's commit protocol in `spec/QueueBroker.tla` with TLC. It needs Java and downloads `tla2tools.jar` into `.cache/`. It also checks that the spec fails when the R2 compare-and-set is removed.
 

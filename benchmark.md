@@ -1,10 +1,12 @@
 # R2 queue benchmark and S3 estimate
 
-Measured August 31, 2026.
+Measured August 31, 2026, against the queue as it was then: a 5 ms commit loop with no write pacing and no `429` retry. Every measurement, and every statement about the "August design", refers to that version.
+
+The broker has changed since. It now starts at most one write per queue per `QUEUE_COMMIT_INTERVAL_MS` (default `1000`) and retries `429` and transient R2 errors with jittered backoff, as described in [ADR 0001](docs/adr/0001-r2-commit-pacing-and-retry.md). Nothing here has been measured against the current broker or against real R2.
 
 ## Result
 
-The queue batches correctly, but the current R2 design cannot use its 5 ms commit interval in production.
+The queue batches correctly, but the August design could not use its 5 ms commit interval in production.
 
 Cloudflare R2 allows at most one write per second to the same object key. This queue rewrites one `queue.json`, so one queue has a hard ceiling of one durable commit per second. Client throughput can exceed one job per second only by putting many jobs into each commit. Cloudflare says writes above the same-key limit return HTTP `429`.
 
@@ -20,7 +22,7 @@ The run created no bucket and deployed no Worker. This report has no remote R2 l
 
 ## Queue under test
 
-The benchmark tested the HTTP API and the code in [`src/broker.ts`](src/broker.ts). Each named queue routes to one Durable Object. The broker batches requests and rewrites `queues/<queue>/queue.json`. It acknowledges each request after the conditional R2 `put()` succeeds.
+The benchmark tested the HTTP API and the August version of [`src/broker.ts`](src/broker.ts). Each named queue routes to one Durable Object. The broker batches requests and rewrites `queues/<queue>/queue.json`. It acknowledges each request after the conditional R2 `put()` succeeds.
 
 The test payload was 126 to 128 bytes of JSON. Each run used a fresh queue name. Push tests issued 400 requests at fixed concurrency. Claim and completion tests used concurrency 32. Every result below is the median of three runs.
 
@@ -93,14 +95,16 @@ Examples:
 
 This is a ceiling, not a latency measurement. Serialization time, object size, R2 `put()` latency, retries, and Durable Object load can reduce it.
 
-The current `QUEUE_BATCH_WINDOW_MS=5` setting is unsafe for remote R2. It lets the broker start another commit before the one-write-per-second limit allows it. The broker also lacks a specific `429` retry path. Under steady traffic, requests can fail instead of waiting for the next allowed commit.
+In the August design, `QUEUE_BATCH_WINDOW_MS=5` was unsafe for remote R2. It let the broker start another commit before the one-write-per-second limit allowed it, and the broker had no specific `429` retry path. Under steady traffic, requests could fail instead of waiting for the next allowed commit.
 
-To retain the one-file design on R2, the broker needs all of the following:
+Keeping the one-file design on R2 needed all of the following. The current broker has the first three:
 
-- a commit scheduler that starts no more than one same-key write per second
+- a commit scheduler that starts no more than one same-key write per second (`QUEUE_COMMIT_INTERVAL_MS`)
 - bounded retry with jitter for `429` and transient R2 errors
-- enough pending-request capacity for one-second batches
-- multiple queue names when one shard cannot hold the arrival rate
+- enough pending-request capacity for one-second batches (`MAX_PENDING_MUTATIONS`)
+- multiple queue names when one shard cannot hold the arrival rate, which is up to the client
+
+`QUEUE_BATCH_WINDOW_MS=5` is still the default. It now only sets how long the broker waits to collect the first batch, not how often it writes.
 
 Committing once per second adds batching delay. With steady arrivals, the scheduling delay alone averages about 500 ms. The longest delays approach 1 second, before the R2 write time. Remote R2 latency remains unmeasured.
 
@@ -172,19 +176,17 @@ Larger batches lower request cost and the bytes rewritten per job. On R2, batchi
 
 ## Decision
 
-Do not deploy the current 5 ms commit loop against R2 unchanged.
+The August decision was not to deploy the 5 ms commit loop against R2 unchanged. The current broker paces and retries its writes, so that objection no longer applies. The remote measurements below are still needed to confirm the fix against real R2.
 
-The broker now writes each queue at most once per `QUEUE_COMMIT_INTERVAL_MS` (default `1000`) and retries `429` and transient R2 errors with jittered backoff. The remote measurements below are still needed to confirm that against real R2.
-
-For a low-rate notification queue, keep the one-file design and pace commits at one per second. Retry `429` responses and use a one-second batch. For higher rates, split jobs across queue files. If strict global FIFO across all jobs matters more than the one-file constraint, do not use R2 to coordinate the live queue. Use Durable Object SQLite or Cloudflare Queues instead, with R2 for snapshots or an append-only audit log.
+For a low-rate notification queue, keep the one-file design, which now paces commits at one per second. For higher rates, split jobs across queue files. If strict global FIFO across all jobs matters more than the one-file constraint, do not use R2 to coordinate the live queue. Use Durable Object SQLite or Cloudflare Queues instead, with R2 for snapshots or an append-only audit log.
 
 ## Remote benchmark still needed
 
 After you enable R2 on the Cloudflare account, run these remote tests with fresh queue names:
 
 1. Deploy the Worker and bind a real `turbo-queues` bucket.
-2. Test the current 5 ms loop to record the first `429` threshold and error behavior.
-3. Test a corrected 1-second commit scheduler at client concurrency 1, 8, 32, 128, and 1,000.
+2. Set `QUEUE_COMMIT_INTERVAL_MS=0`, which removes the pacing as in the August design, to record the first `429` threshold and how the retries behave.
+3. Test the default 1-second commit interval at client concurrency 1, 8, 32, 128, and 1,000.
 4. Record successful operations, `429` responses, retries, jobs per commit, p50, p95, p99, queue bytes, and R2 operations billed.
 5. Repeat from at least two client regions and record Durable Object placement.
 

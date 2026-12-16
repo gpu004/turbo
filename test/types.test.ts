@@ -6,7 +6,10 @@ import {
   planBatch,
   publicJob,
   type BatchMutation,
+  type CompletedJob,
   type LeasedJob,
+  type MutationOf,
+  type PublicCompletedJob,
   type PublicJob,
   type QueueJob,
 } from "../src/model";
@@ -17,6 +20,31 @@ const now = Instant.make("2026-08-31T12:00:00.000Z");
 const jobId = JobId.make("job-1");
 
 const token = LeaseToken.make("lease-1");
+
+const heartbeat: MutationOf<"heartbeat"> = {
+  kind: "heartbeat",
+  jobId,
+  leaseToken: token,
+  leaseSeconds: 60,
+  now,
+};
+
+const complete: MutationOf<"complete"> = {
+  kind: "complete",
+  jobId,
+  leaseToken: token,
+  retainSeconds: 60,
+  now,
+};
+
+const leased: LeasedJob = {
+  id: jobId,
+  payload: null,
+  enqueuedAt: now,
+  attempts: 1,
+  state: "leased",
+  lease: { token, workerId: WorkerId.make("w"), heartbeatAt: now, expiresAt: now },
+};
 
 function checkMutationTypes(mutation: BatchMutation<void>): void {
   Effect.runSync(
@@ -34,19 +62,28 @@ describe("compile-time guarantees", () => {
   it("rejects unvalidated or swapped identifiers", () =>
     checkMutationTypes((apply) => {
       // @ts-expect-error a raw string is not a JobId
-      apply({ kind: "complete", jobId: "job-1", leaseToken: token, now });
+      apply({ ...complete, jobId: "job-1" });
 
-      // @ts-expect-error jobId and leaseToken are swapped
-      apply({ kind: "complete", jobId: token, leaseToken: jobId, now });
+      // @ts-expect-error a LeaseToken is not a JobId
+      apply({ ...complete, jobId: token });
+
+      // @ts-expect-error a JobId is not a LeaseToken
+      apply({ ...complete, leaseToken: jobId });
 
       // @ts-expect-error a raw string is not an Instant
-      apply({ kind: "complete", jobId, leaseToken: token, now: "yesterday" });
+      apply({ ...complete, now: "yesterday" });
+
+      apply(complete);
     }));
 
   it("rejects mutations missing fields for their kind", () =>
     checkMutationTypes((apply) => {
+      const { leaseSeconds: _leaseSeconds, ...incomplete } = heartbeat;
+
       // @ts-expect-error heartbeat needs leaseSeconds
-      apply({ kind: "heartbeat", jobId, leaseToken: token, now });
+      apply(incomplete);
+
+      apply(heartbeat);
     }));
 
   it("ties each mutation kind to its own result type", () =>
@@ -64,33 +101,48 @@ describe("compile-time guarantees", () => {
     }));
 
   it("makes a lease-less leased job and job mutation unrepresentable", () => {
-    const fields = { id: jobId, payload: null, enqueuedAt: now, attempts: 0 };
+    const { lease: _lease, ...withoutLease } = leased;
 
     // @ts-expect-error a leased job must carry a lease
-    const leaseless: QueueJob = { ...fields, state: "leased" };
+    const leaseless: QueueJob = withoutLease;
 
-    const pending: QueueJob = { ...fields, state: "pending" };
+    const job: QueueJob = leased;
+
+    expectTypeOf(job.attempts).toEqualTypeOf<number>();
 
     // @ts-expect-error jobs are immutable values
-    pending.attempts = 1;
+    job.attempts = 1;
 
     expectTypeOf(leaseless).toEqualTypeOf<QueueJob>();
   });
 
   it("keeps a lease token out of a job shown to anyone but its holder", () => {
-    const leased: LeasedJob = {
-      id: jobId,
-      payload: null,
-      enqueuedAt: now,
-      attempts: 1,
-      state: "leased",
-      lease: { token, workerId: WorkerId.make("w"), heartbeatAt: now, expiresAt: now },
-    };
+    const { token: _token, ...publicLease } = leased.lease;
+
+    const redacted: PublicJob = { ...leased, lease: publicLease };
 
     // @ts-expect-error a leased job still carries its token
-    const leaked: PublicJob = leased;
+    const leaked: PublicJob = { ...leased, lease: leased.lease };
 
-    const shown: PublicJob = publicJob(leased);
+    expectTypeOf(redacted).toExtend<PublicJob>();
+    expectTypeOf(leaked).toEqualTypeOf<PublicJob>();
+    expectTypeOf(publicJob(leased)).toEqualTypeOf<PublicJob>();
+  });
+
+  it("keeps a lease token out of a completed job shown to anyone but its holder", () => {
+    const completed: CompletedJob = {
+      jobId,
+      leaseToken: token,
+      completedAt: now,
+      expiresAt: now,
+    };
+
+    const { leaseToken: _leaseToken, ...redacted } = completed;
+
+    const shown: PublicCompletedJob = redacted;
+
+    // @ts-expect-error a completed job still carries its token
+    const leaked: PublicCompletedJob = completed;
 
     expectTypeOf(leaked).toEqualTypeOf(shown);
   });

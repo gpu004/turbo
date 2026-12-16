@@ -1,13 +1,13 @@
 import { isAbsolute, relative } from "node:path";
 import { defineRule, eslintCompatPlugin } from "@oxlint/plugins";
 
-import type { ESTree, SourceCode } from "@oxlint/plugins";
+import type { ESTree, Scope, SourceCode } from "@oxlint/plugins";
 
 function isGlobal(sourceCode: SourceCode, node: ESTree.Node, name: string): boolean {
   if (node.type !== "Identifier" || node.name !== name) return false;
   if (sourceCode.isGlobalReference(node)) return true;
 
-  for (let scope = sourceCode.getScope(node); scope !== null; scope = scope.upper) {
+  for (let scope: Scope | null = sourceCode.getScope(node); scope !== null; scope = scope.upper) {
     if (scope.set.get(name)?.defs.length) return false;
   }
 
@@ -70,11 +70,20 @@ const noAmbientEffectsRule = defineRule({
   },
 });
 
-const ALLOWED_DIRECTIVE =
-  /^\s*(?:@ts-expect-error(?:\s|$)|SAFETY\s*:\s*\S|expect:\s*turbo\/[a-z-]+(?:\s|$))/u;
+const TYPE_TESTS = "test/types.test.ts";
 
-function isAllowedDirective(comment: ESTree.Comment): boolean {
-  return comment.type === "Shebang" || ALLOWED_DIRECTIVE.test(comment.value);
+const EXPECT_ERROR = /^\s*@ts-expect-error(?:\s|$)/u;
+
+const SAFETY = /^\s*SAFETY\s*:\s*\S/u;
+
+const EXPECT_MARKER = /^\s*expect:\s*turbo\/[a-z-]+(?:\s|$)/u;
+
+function isAllowedDirective(comment: ESTree.Comment, filePath: string): boolean {
+  if (comment.type === "Shebang") return true;
+  if (EXPECT_ERROR.test(comment.value)) return filePath === TYPE_TESTS;
+  if (comment.value.includes("@ts-")) return false;
+
+  return SAFETY.test(comment.value) || EXPECT_MARKER.test(comment.value);
 }
 
 function configuredMaxComments(option: unknown): ReadonlyMap<string, number> {
@@ -134,11 +143,11 @@ const noCommentsRule = defineRule({
   createOnce(context) {
     return {
       Program(node) {
+        const filePath = normalizeFilePath(context.cwd, context.filename);
         const comments = context.sourceCode
           .getAllComments()
-          .filter((comment) => !isAllowedDirective(comment));
+          .filter((comment) => !isAllowedDirective(comment, filePath));
         const maxByFile = configuredMaxComments(context.options?.[0]);
-        const filePath = normalizeFilePath(context.cwd, context.filename);
         const budget = maxByFile.get(filePath);
 
         if (budget === undefined || budget <= 0) {
@@ -246,21 +255,77 @@ const noRawEnvVarsRule = defineRule({
   },
 });
 
-export const RULE_OWNERS: Readonly<Record<string, readonly string[]>> = {
+const STATEMENT = /(?:Statement|Declaration|Definition)$/u;
+
+function trailsEarlierCode(sourceCode: SourceCode, comment: ESTree.Comment, node: ESTree.Node) {
+  const previous = sourceCode.getTokenBefore(comment);
+
+  return (
+    previous?.loc.end.line === comment.loc.start.line && comment.loc.end.line < node.loc.start.line
+  );
+}
+
+function isDocumentedCast(sourceCode: SourceCode, cast: ESTree.Node): boolean {
+  for (let node: ESTree.Node | null = cast; node !== null; node = node.parent) {
+    const start = node;
+    const documented = sourceCode
+      .getCommentsBefore(start)
+      .some(
+        (comment) => SAFETY.test(comment.value) && !trailsEarlierCode(sourceCode, comment, start),
+      );
+
+    if (documented) return true;
+
+    if (STATEMENT.test(node.type) && !node.parent?.type.startsWith("Export")) return false;
+  }
+
+  return false;
+}
+
+function isConstAssertion({ typeAnnotation }: ESTree.TSAsExpression | ESTree.TSTypeAssertion) {
+  return (
+    typeAnnotation.type === "TSTypeReference" &&
+    typeAnnotation.typeName.type === "Identifier" &&
+    typeAnnotation.typeName.name === "const"
+  );
+}
+
+const requireSafetyCommentRule = defineRule({
+  meta: {
+    type: "problem",
+    docs: { description: "Require a SAFETY comment on every type assertion." },
+    messages: {
+      undocumented:
+        "Remove this type assertion, or put a `SAFETY:` comment directly before its statement that says why it holds.",
+    },
+  },
+  createOnce(context) {
+    function check(node: ESTree.TSAsExpression | ESTree.TSTypeAssertion): void {
+      if (isConstAssertion(node) || isDocumentedCast(context.sourceCode, node)) return;
+
+      context.report({ node, messageId: "undocumented" });
+    }
+
+    return { TSAsExpression: check, TSTypeAssertion: check };
+  },
+});
+
+const rules = {
+  "no-ambient-effects": noAmbientEffectsRule,
+  "no-comments": noCommentsRule,
+  "no-json-parse": noJsonParseRule,
+  "no-raw-env-vars": noRawEnvVarsRule,
+  "require-safety-comment": requireSafetyCommentRule,
+};
+
+export const RULE_OWNERS = {
   "no-ambient-effects": ["src/domain.ts"],
   "no-comments": [],
   "no-json-parse": ["src/rpc.ts"],
   "no-raw-env-vars": ["src/config.ts"],
-};
+  "require-safety-comment": [],
+} satisfies Readonly<Record<keyof typeof rules, readonly string[]>>;
 
-const turboPlugin = eslintCompatPlugin({
-  meta: { name: "turbo" },
-  rules: {
-    "no-ambient-effects": noAmbientEffectsRule,
-    "no-comments": noCommentsRule,
-    "no-json-parse": noJsonParseRule,
-    "no-raw-env-vars": noRawEnvVarsRule,
-  },
-});
+const turboPlugin = eslintCompatPlugin({ meta: { name: "turbo" }, rules });
 
 export default turboPlugin;

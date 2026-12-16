@@ -18,10 +18,14 @@ A turbo lint rule bans an operation everywhere and is turned off only for the mo
 - If you change how `src/broker.ts` loads, caches, or writes the queue, update `spec/QueueBroker.tla` in the same change. Nothing links the spec to the code, so they can drift apart unnoticed.
 - `readme.md` is the API contract for clients. Update it when a route, status code, response shape, or guarantee changes.
 
+Past decisions and their reasons are in `docs/adr`. Read the relevant record before changing the code it names.
+
 ## Commands
 
 ```sh
-npm run check       # lint, lint-rule tests, format, Wrangler dry run, tsc
-npm test            # unit, property, type, and Worker tests
+npm ci              # once per clone, nothing else to set up
+npm run dev         # run the Worker locally at http://localhost:8787
+npm run check       # generated types, lint, lint-rule tests, format, Wrangler dry run, tsc and its type tests
+npm test            # unit, property, and Worker tests
 npm run verify:tla  # TLC model check of spec/QueueBroker.tla (needs Java)
 ```

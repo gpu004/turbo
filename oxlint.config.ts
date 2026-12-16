@@ -1,6 +1,11 @@
 import cloudflare from "@cloudflare/oxlint-config";
 import { defineConfig } from "oxlint";
 
+const PURE_MODULES = ["config", "domain", "model", "router", "rpc"];
+
+const PURE_MODULE_MESSAGE =
+  "Pure modules may only import packages and other pure modules, not the Workers runtime or the broker. Pass values in instead.";
+
 export default defineConfig({
   extends: [cloudflare],
   env: { ...cloudflare.env },
@@ -45,6 +50,7 @@ export default defineConfig({
         bindings: ["QUEUE_BUCKET", "QUEUE_BROKER"],
       },
     ],
+    "turbo/require-safety-comment": "error",
   },
   overrides: [
     {
@@ -72,26 +78,27 @@ export default defineConfig({
       },
     },
     {
-      files: ["src/domain.ts", "src/model.ts", "src/config.ts", "src/rpc.ts", "src/router.ts"],
+      files: ["tools/oxlint/turbo/test.ts"],
+      rules: {
+        "no-console": "off",
+      },
+    },
+    {
+      files: PURE_MODULES.map((name) => `src/${name}.ts`),
       rules: {
         "no-restricted-imports": [
           "error",
           {
-            paths: [
+            patterns: [
               {
-                name: "cloudflare:workers",
-                message:
-                  "Pure modules must not depend on the Workers runtime or the broker. Pass values in instead.",
-              },
-              {
-                name: "./broker",
-                message:
-                  "Pure modules must not depend on the Workers runtime or the broker. Pass values in instead.",
-              },
-              {
-                name: "./index",
-                message:
-                  "Pure modules must not depend on the Workers runtime or the broker. Pass values in instead.",
+                group: [
+                  "cloudflare:*",
+                  ".",
+                  "./**",
+                  "../**",
+                  ...PURE_MODULES.flatMap((name) => [`!./${name}`, `!./${name}.ts`]),
+                ],
+                message: PURE_MODULE_MESSAGE,
               },
             ],
           },
