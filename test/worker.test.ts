@@ -1,4 +1,5 @@
 import { env, exports } from "cloudflare:workers";
+import { Schema } from "effect";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { JsonValue } from "../src/domain";
 import worker from "../src/index";
@@ -139,6 +140,71 @@ describe("queue Worker", () => {
     expect(text).toContain("workerId");
     expect(text).not.toContain(leasedToken);
     expect(text).not.toContain(doneToken);
+  });
+});
+
+const LogLine = Schema.fromJsonString(
+  Schema.Struct({
+    message: Schema.String,
+    annotations: Schema.Struct({
+      queue: Schema.optionalKey(Schema.String),
+      path: Schema.optionalKey(Schema.String),
+    }),
+  }),
+);
+
+describe("queue Worker logs", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("writes JSON at a console level per severity, without payloads, keys, or tokens", async () => {
+    const lines: string[] = [];
+
+    for (const level of ["info", "warn", "error"] as const) {
+      vi.spyOn(console, level).mockImplementation((line: string) => {
+        const { message, annotations } = Schema.decodeSync(LogLine)(line);
+
+        lines.push(`${level} ${message} ${annotations.path ?? annotations.queue}`, line);
+      });
+    }
+
+    const payload = "secret-payload";
+    const headers = { "idempotency-key": "secret-key" };
+    const put = env.QUEUE_BUCKET.put.bind(env.QUEUE_BUCKET);
+
+    vi.spyOn(env.QUEUE_BUCKET, "put").mockImplementationOnce(async (...args) => {
+      await put(...args);
+      throw new Error("put: internal error (10001)");
+    });
+
+    await post("/queues/logged/jobs", { payload }, headers);
+
+    const token = await claimOne("logged");
+
+    const secrets = `${payload} secret-key ${token}`;
+
+    const unreadable = {
+      "not-json": `"${secrets}`,
+      "other-version": JSON.stringify({ version: 2, queue: "other-version", jobs: secrets }),
+      "wrong-shape": JSON.stringify({ version: 1, queue: "wrong-shape", jobs: secrets }),
+    };
+
+    for (const [queue, body] of Object.entries(unreadable)) {
+      await env.QUEUE_BUCKET.put(`queues/${queue}/queue.json`, body);
+      await exports.default.fetch(`https://queue.test/queues/${queue}`);
+    }
+
+    expect(lines.filter((_line, index) => index % 2 === 0)).toEqual([
+      "warn commit_retried logged",
+      "info commit_succeeded logged",
+      "info commit_succeeded logged",
+      "error request_failed /queues/not-json",
+      "error request_failed /queues/other-version",
+      "error request_failed /queues/wrong-shape",
+    ]);
+    expect(lines.join("\n")).not.toMatch(/secret-/u);
+    expect(lines.join("\n")).not.toContain(token);
   });
 });
 

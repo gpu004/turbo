@@ -33,6 +33,17 @@ jobs:
       # Unit, property, and Worker integration tests.
       - run: npm test
 
+      # Every scenario over HTTP against the real Worker.
+      - run: npm run drive -- all
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: drive-evidence
+          path: .drive
+          include-hidden-files: true
+          if-no-files-found: ignore
+
   model-check:
     runs-on: ubuntu-latest
     timeout-minutes: 15

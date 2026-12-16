@@ -3,6 +3,20 @@ import { defineConfig } from "oxlint";
 
 const PURE_MODULES = ["config", "domain", "model", "router", "rpc"];
 
+const UNTYPED_LOG_MESSAGE =
+  "Use `log` from src/log.ts, whose typed fields keep payloads, lease tokens, and idempotency keys out of the logs.";
+
+const EFFECT_LOG_FUNCTIONS = [
+  "log",
+  "logDebug",
+  "logError",
+  "logFatal",
+  "logInfo",
+  "logTrace",
+  "logWarning",
+  "logWithLevel",
+];
+
 const PURE_MODULE_MESSAGE =
   "Pure modules may only import packages and other pure modules, not the Workers runtime or the broker. Pass values in instead.";
 
@@ -33,6 +47,14 @@ export default defineConfig({
     curly: "off",
     "import/consistent-type-specifier-style": "off",
     "oxc/no-accumulating-spread": "error",
+    "no-restricted-properties": [
+      "error",
+      ...EFFECT_LOG_FUNCTIONS.map((property) => ({
+        object: "Effect",
+        property,
+        message: UNTYPED_LOG_MESSAGE,
+      })),
+    ],
     "react-hooks/rules-of-hooks": "off",
     "typescript/array-type": "off",
     "unicorn/numeric-separators-style": "off",
@@ -78,7 +100,13 @@ export default defineConfig({
       },
     },
     {
-      files: ["tools/oxlint/turbo/test.ts"],
+      files: ["src/log.ts"],
+      rules: {
+        "no-restricted-properties": "off",
+      },
+    },
+    {
+      files: ["tools/drive/index.ts", "tools/drive/worker.ts", "tools/oxlint/turbo/test.ts"],
       rules: {
         "no-console": "off",
       },

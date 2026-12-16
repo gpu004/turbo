@@ -27,6 +27,7 @@ import {
   type QueueName,
   type WorkerId,
 } from "./domain";
+import { causeMessage, log, logger } from "./log";
 import { decode, encode, type Encoded } from "./rpc";
 import {
   emptyQueue,
@@ -42,6 +43,7 @@ import {
   type QueueFile,
   type QueueFileError,
   type ResultOf,
+  type Shed,
 } from "./model";
 
 const RETRYABLE_R2_CODE = /\((?:10058|10001|10043|10054)\)\s*$/u;
@@ -161,13 +163,29 @@ interface PendingCommand {
   readonly fail: (cause: Cause.Cause<CommitError>) => Effect.Effect<void>;
 }
 
+interface Settled {
+  readonly deliveries: readonly Effect.Effect<void>[];
+  readonly shed: Shed;
+  readonly stored?: {
+    readonly revision: number;
+    readonly bytes: number;
+    readonly evicted: number;
+  };
+}
+
 interface FlushState {
   readonly pending: readonly PendingCommand[];
   readonly pendingBytes: number;
+  readonly refused: number;
   readonly idle: Deferred.Deferred<void> | undefined;
 }
 
 const MAX_COMMIT_ATTEMPTS = 5;
+
+const RETRY_REASONS = {
+  CompareAndSetConflict: "lost_compare_and_set",
+  StorageFailure: "storage_failure",
+} as const;
 
 type Retryable = CompareAndSetConflict | (StorageFailure & { readonly retryable: true });
 
@@ -212,7 +230,12 @@ export class Broker extends Context.Service<
       const background = yield* Background;
       const commits = yield* makeCommitProtocol;
       const boundQueue = yield* Ref.make(Option.none<QueueName>());
-      const flush = yield* Ref.make<FlushState>({ pending: [], pendingBytes: 0, idle: undefined });
+      const flush = yield* Ref.make<FlushState>({
+        pending: [],
+        pendingBytes: 0,
+        refused: 0,
+        idle: undefined,
+      });
 
       const bindQueue = Effect.fn(function* (queue: QueueName) {
         const bound = yield* Ref.modify(boundQueue, (current) =>
@@ -235,19 +258,20 @@ export class Broker extends Context.Service<
           while (true) {
             yield* commits.waitForTurn;
 
-            const batch = yield* Ref.modify(
-              flush,
-              (state): [readonly PendingCommand[], FlushState] =>
-                state.pending.length === 0
-                  ? [state.pending, { pending: [], pendingBytes: 0, idle: undefined }]
-                  : [state.pending, { pending: [], pendingBytes: 0, idle: state.idle }],
-            );
+            const { pending: batch, refused } = yield* Ref.getAndUpdate(flush, (state) => ({
+              pending: [],
+              pendingBytes: 0,
+              refused: 0,
+              idle: state.pending.length === 0 ? undefined : state.idle,
+            }));
 
             if (batch.length === 0) return;
 
             const queue = yield* Ref.get(boundQueue);
 
             if (Option.isNone(queue)) return yield* Effect.die("queue broker is not initialized");
+
+            if (refused > 0) yield* log("mutations_refused", { queue: queue.value, refused });
 
             yield* commits.commit(queue.value, batch).pipe(
               Effect.matchCauseEffect({
@@ -287,14 +311,15 @@ export class Broker extends Context.Service<
                 state.pending.length > 0 &&
                 state.pendingBytes + bytes > settings.maxQueueBytes);
 
-            if (full) return ["full", state];
+            if (full) return ["full", { ...state, refused: state.refused + 1 }];
 
-            const pending = [...state.pending, command];
-            const pendingBytes = state.pendingBytes + bytes;
+            const joined = {
+              ...state,
+              pending: [...state.pending, command],
+              pendingBytes: state.pendingBytes + bytes,
+            };
 
-            return state.idle === undefined
-              ? ["start", { pending, pendingBytes, idle }]
-              : ["joined", { pending, pendingBytes, idle: state.idle }];
+            return state.idle === undefined ? ["start", { ...joined, idle }] : ["joined", joined];
           },
         );
 
@@ -412,8 +437,8 @@ const makeCommitProtocol = Effect.gen(function* () {
   const commitOnce = Effect.fn(function* (
     queue: QueueName,
     batch: readonly PendingCommand[],
-    unconfirmed: Map<CommitId, readonly Effect.Effect<void>[]>,
-  ) {
+    unconfirmed: Map<CommitId, Settled>,
+  ): Effect.fn.Return<Settled, CommitError | CompareAndSetConflict> {
     yield* waitForTurn;
 
     const cached = yield* Ref.get(snapshotRef);
@@ -433,11 +458,17 @@ const makeCommitProtocol = Effect.gen(function* () {
       commitId,
     );
 
-    if (!plan.changed) return plan.results;
+    if (!plan.changed) return { deliveries: plan.results, shed: plan.shed };
+
+    const settled: Settled = {
+      deliveries: plan.results,
+      shed: plan.shed,
+      stored: { revision: plan.file.revision, bytes: plan.bytes, evicted: plan.evicted },
+    };
 
     const stored = yield* pacedPut(queue, plan.body, snapshot.etag).pipe(
       Effect.tapError(() =>
-        Effect.sync(() => unconfirmed.set(commitId, plan.results)).pipe(
+        Effect.sync(() => unconfirmed.set(commitId, settled)).pipe(
           Effect.andThen(Ref.set(snapshotRef, Option.none())),
         ),
       ),
@@ -453,11 +484,38 @@ const makeCommitProtocol = Effect.gen(function* () {
 
     yield* Ref.set(snapshotRef, Option.some({ file: plan.file, etag: stored }));
 
-    return plan.results;
+    return settled;
   });
 
-  const commit = (queue: QueueName, batch: readonly PendingCommand[]) =>
-    commitOnce(queue, batch, new Map()).pipe(
+  const commit = Effect.fn(function* (queue: QueueName, batch: readonly PendingCommand[]) {
+    const startedAt = yield* Clock.currentTimeMillis;
+    const unconfirmed = new Map<CommitId, Settled>();
+    let attempts = 0;
+
+    const progress = Clock.currentTimeMillis.pipe(
+      Effect.map((now) => ({
+        queue,
+        batch: batch.length,
+        attempts,
+        durationMs: now - startedAt,
+      })),
+    );
+
+    const { deliveries, shed, stored } = yield* Effect.suspend(() => {
+      attempts += 1;
+
+      return commitOnce(queue, batch, unconfirmed);
+    }).pipe(
+      Effect.tapError((error) =>
+        isRetryable(error) && attempts < MAX_COMMIT_ATTEMPTS
+          ? log("commit_retried", {
+              queue,
+              attempt: attempts,
+              reason: RETRY_REASONS[error._tag],
+              error: error.message,
+            })
+          : Effect.void,
+      ),
       Effect.retry({
         times: MAX_COMMIT_ATTEMPTS - 1,
         while: isRetryable,
@@ -470,7 +528,21 @@ const makeCommitProtocol = Effect.gen(function* () {
           }),
         ),
       ),
+      Effect.tapCause((cause) =>
+        progress.pipe(
+          Effect.flatMap((fields) =>
+            log("commit_failed", { ...fields, error: causeMessage(cause) }),
+          ),
+        ),
+      ),
     );
+
+    if (shed.pushes + shed.leases > 0) yield* log("commit_shed", { queue, ...shed });
+
+    if (stored) yield* log("commit_succeeded", { ...(yield* progress), ...stored });
+
+    return deliveries;
+  });
 
   const inspect = Effect.fn(function* (queue: QueueName) {
     const snapshot = yield* reload(queue);
@@ -496,6 +568,7 @@ export class QueueBroker extends DurableObject<Env> {
             Background.waitUntil(ctx),
           ),
         ),
+        Layer.merge(logger),
       ),
     );
   }

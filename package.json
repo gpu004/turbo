@@ -7,6 +7,7 @@
   "scripts": {
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
+    "drive": "node tools/drive/index.ts",
     "lint": "npm run types && oxlint . --deny-warnings --disable-nested-config --ignore-pattern \"tools/oxlint/turbo/fixtures/**\"",
     "lint:rules": "node tools/oxlint/turbo/test.ts",
     "format": "oxfmt --write .",

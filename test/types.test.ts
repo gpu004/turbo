@@ -1,6 +1,15 @@
 import { Effect, Schema } from "effect";
 import { describe, expectTypeOf, it } from "vitest";
-import { CommitId, Instant, JobId, LeaseToken, QueueName, WorkerId } from "../src/domain";
+import {
+  CommitId,
+  IdempotencyKey,
+  Instant,
+  JobId,
+  LeaseToken,
+  QueueName,
+  WorkerId,
+} from "../src/domain";
+import { log } from "../src/log";
 import {
   emptyQueue,
   planBatch,
@@ -166,6 +175,21 @@ describe("compile-time guarantees", () => {
       // @ts-expect-error the values are plain structs
       record: Schema.Record(Schema.String, closed),
     });
+  });
+
+  it("refuses to log a payload, a lease token, or an idempotency key", () => {
+    const queue = QueueName.make("q");
+
+    log("mutations_refused", { queue, refused: 1 });
+
+    // @ts-expect-error a lease token is not a queue name
+    log("mutations_refused", { queue: token, refused: 1 });
+
+    // @ts-expect-error an idempotency key is not a queue name
+    log("mutations_refused", { queue: IdempotencyKey.make("key"), refused: 1 });
+
+    // @ts-expect-error the event has no such field
+    log("mutations_refused", { queue, refused: 1, payload: leased.payload });
   });
 
   it("only exposes route params the pattern captures", () => {

@@ -152,7 +152,21 @@ describe("queue invariants", () => {
         { ...pending, idempotencyKey: key },
         { ...leased, idempotencyKey: key },
       ]),
-    ).toMatch("used by two jobs");
+    ).toBe("jobs a and b have the same idempotency key");
+    expect(
+      invariantViolation(
+        [{ ...pending, idempotencyKey: key }],
+        [
+          {
+            jobId: leased.id,
+            leaseToken: leased.lease.token,
+            idempotencyKey: key,
+            completedAt: NOW,
+            expiresAt: NOW,
+          },
+        ],
+      ),
+    ).toBe("jobs a and b have the same idempotency key");
     expect(invariantViolation([{ ...pending, attempts: 1 }])).toMatch("has 1 attempts");
     expect(invariantViolation([{ ...leased, attempts: 0 }])).toMatch("has no attempts");
     expect(invariantViolation([leased, { ...leased, id: JobId.make("c") }])).toMatch("lease token");
@@ -434,11 +448,13 @@ describe("queue model", () => {
 
     expect(fitted.results).toEqual(two.results);
     expect(fitted.file).toEqual(two.file);
+    expect(fitted.shed).toEqual({ pushes: 0, leases: 1 });
     expect(lone.results).toMatchObject([{ ok: true, jobs: [{ id: "job-1" }] }]);
     expect(full).toEqual({
       file: lone.file,
       changed: false,
       results: [{ ok: true, kind: "claim", jobs: [] }],
+      shed: { pushes: 0, leases: 2 },
     });
   });
 

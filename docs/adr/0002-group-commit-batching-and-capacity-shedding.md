@@ -12,7 +12,7 @@ Each mutation kind produces its own result type. `PendingCommand.prepare(now)` c
 
 ### 2. Atomic batch drain and loop termination
 
-In `flushLoop`, draining `pending` and clearing `idle` happen in a single `Ref.modify` step. When `pending` is empty, `idle` becomes `undefined` atomically, guaranteeing that any command enqueued after the last batch always starts a new flush loop instead of stranding without an active worker fiber.
+In `flushLoop`, draining `pending` and clearing `idle` happen in a single `Ref` update. When `pending` is empty, `idle` becomes `undefined` atomically, guaranteeing that any command enqueued after the last batch always starts a new flush loop instead of stranding without an active worker fiber.
 
 ### 3. Generate one `JobId` per `push` across attempts
 

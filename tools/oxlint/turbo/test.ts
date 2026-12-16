@@ -251,6 +251,11 @@ function verifyConfigIsLive(): void {
     ]),
   );
 
+  const untypedLog = 'import { Effect } from "effect"; export const write = Effect.logInfo;';
+
+  files.set("src/broker.ts", [[untypedLog, "eslint(no-restricted-properties)"]]);
+  files.set("src/log.ts", [[untypedLog]]);
+
   inTempDir((dir) => {
     for (const path of [CONFIG_PATH, "tools"]) cpSync(path, join(dir, path), { recursive: true });
 

@@ -1,4 +1,4 @@
-import { Effect, Exit, Layer } from "effect";
+import { Effect, Exit, Layer, Logger } from "effect";
 import { describe, expect, it } from "vitest";
 import {
   Background,
@@ -21,7 +21,7 @@ import {
   QueueName,
   WorkerId,
 } from "../src/domain";
-import { emptyQueue } from "../src/model";
+import { emptyQueue, serializedBytes } from "../src/model";
 import { memoryStore, type MemoryStore } from "./memory-store";
 
 const Q = QueueName.make("broker");
@@ -59,7 +59,12 @@ function runBroker<A, E>(
   store: MemoryStore,
   program: Effect.Effect<A, E, Broker>,
   env: SettingsEnv = {},
+  logs: unknown[] = [],
 ): Promise<Exit.Exit<A, E>> {
+  const collect = Logger.map(Logger.formatStructured, ({ message, level, annotations }) => {
+    logs.push([level, message, annotations]);
+  });
+
   const services = Layer.mergeAll(
     Settings.fromEnv({ QUEUE_BATCH_WINDOW_MS: "20", QUEUE_COMMIT_INTERVAL_MS: "0", ...env }),
     sequentialIds(),
@@ -68,7 +73,10 @@ function runBroker<A, E>(
   );
 
   return Effect.runPromiseExit(
-    program.pipe(Effect.provide(Broker.layer.pipe(Layer.provide(services)))),
+    program.pipe(
+      Effect.provide(Broker.layer.pipe(Layer.provide(services))),
+      Effect.provide(Logger.layer([collect])),
+    ),
   );
 }
 
@@ -555,4 +563,205 @@ describe("queue broker", () => {
       Exit.succeed(expect.objectContaining({ ok: true, alreadyCompleted: false })),
     );
   }, 10_000);
+});
+
+describe("queue broker logs", () => {
+  const SECRET = "do-not-log";
+
+  const committed = {
+    queue: Q,
+    batch: 1,
+    attempts: 1,
+    bytes: expect.any(Number),
+    evicted: 0,
+    durationMs: expect.any(Number),
+  };
+
+  const pushSecret = Broker.use((broker) =>
+    broker.push(Q, SECRET, IdempotencyKey.make(`key-${SECRET}`)),
+  );
+
+  it("one line per commit, and none for a batch that changes nothing", async () => {
+    const logs: unknown[] = [];
+    const store = memoryStore();
+
+    await runBroker(
+      store,
+      Broker.use(
+        Effect.fn(function* (broker) {
+          yield* broker.claim(Q, WorkerId.make("w"), 1);
+          yield* Effect.all([pushSecret, broker.push(Q, SECRET, undefined)], {
+            concurrency: "unbounded",
+          });
+
+          const [job] = (yield* broker.claim(Q, WorkerId.make("w"), 1)).jobs;
+
+          if (!job) throw new Error("expected a claimed job");
+          yield* broker.heartbeat(Q, job.id, job.lease.token);
+          yield* broker.complete(Q, job.id, job.lease.token);
+          yield* broker.complete(Q, job.id, job.lease.token);
+        }),
+      ),
+      {},
+      logs,
+    );
+
+    expect(logs).toEqual([
+      ["INFO", "commit_succeeded", { ...committed, batch: 2, revision: 1 }],
+      ["INFO", "commit_succeeded", { ...committed, revision: 2 }],
+      ["INFO", "commit_succeeded", { ...committed, revision: 3 }],
+      [
+        "INFO",
+        "commit_succeeded",
+        { ...committed, revision: 4, bytes: serializedBytes(store.file(Q) ?? null) },
+      ],
+    ]);
+    expectNoSecrets(logs);
+  });
+
+  it("each lost compare-and-set, and the commit that failed for good", async () => {
+    const logs: unknown[] = [];
+    let version = 0;
+
+    const store = memoryStore((write) => {
+      version += 1;
+      write({ ...emptyQueue(Q, NOW), revision: version });
+    });
+
+    await runBroker(store, pushSecret, {}, logs);
+
+    const error = "R2 object for queue broker changed during the commit";
+
+    expect(logs).toEqual([
+      ...[1, 2, 3, 4].map((attempt) => [
+        "WARN",
+        "commit_retried",
+        { queue: Q, attempt, reason: "lost_compare_and_set", error },
+      ]),
+      [
+        "ERROR",
+        "commit_failed",
+        {
+          queue: Q,
+          batch: 1,
+          attempts: 5,
+          durationMs: expect.any(Number),
+          error: `queue commit failed after 5 attempts: ${error}`,
+        },
+      ],
+    ]);
+    expectNoSecrets(logs);
+  });
+
+  it.each([true, false])("a retryable storage failure (landed: %s)", async (landed) => {
+    const logs: unknown[] = [];
+
+    const store = memoryStore(undefined, (put) =>
+      put === 1 ? { landed, retryable: true } : undefined,
+    );
+
+    await runBroker(store, pushSecret, {}, logs);
+
+    expect(logs).toEqual([
+      [
+        "WARN",
+        "commit_retried",
+        { queue: Q, attempt: 1, reason: "storage_failure", error: "put failed" },
+      ],
+      ["INFO", "commit_succeeded", { ...committed, attempts: 2, revision: 1 }],
+    ]);
+    expectNoSecrets(logs);
+  });
+
+  it("a storage failure that is not retried", async () => {
+    const logs: unknown[] = [];
+    const store = memoryStore(undefined, () => ({ landed: false, retryable: false }));
+
+    await runBroker(store, pushSecret, {}, logs);
+
+    expect(logs).toEqual([
+      [
+        "ERROR",
+        "commit_failed",
+        {
+          queue: Q,
+          batch: 1,
+          attempts: 1,
+          durationMs: expect.any(Number),
+          error: "put failed",
+        },
+      ],
+    ]);
+  });
+
+  it("what a full queue shed", async () => {
+    const logs: unknown[] = [];
+
+    await runBroker(
+      memoryStore(),
+      Broker.use(
+        Effect.fn(function* (broker) {
+          yield* pushSecret;
+
+          const [job] = (yield* broker.claim(Q, WorkerId.make("w"), 1)).jobs;
+
+          if (!job) throw new Error("expected a claimed job");
+          yield* broker.complete(Q, job.id, job.lease.token);
+
+          logs.length = 0;
+
+          yield* broker.push(Q, SECRET.repeat(70), undefined);
+          yield* Effect.all(
+            [
+              broker.push(Q, SECRET.repeat(40), undefined),
+              broker.push(Q, SECRET.repeat(40), undefined),
+            ],
+            { concurrency: "unbounded" },
+          );
+        }),
+      ),
+      { MAX_QUEUE_BYTES: "1024" },
+      logs,
+    );
+
+    expect(logs).toEqual([
+      ["INFO", "commit_succeeded", { ...committed, revision: 4, evicted: 1 }],
+      ["WARN", "commit_shed", { queue: Q, pushes: 2, leases: 0 }],
+    ]);
+    expectNoSecrets(logs);
+  });
+
+  it("how many mutations an overloaded broker refused, once per commit", async () => {
+    const logs: unknown[] = [];
+
+    await runBroker(
+      memoryStore(),
+      Broker.use((broker) =>
+        Effect.all(
+          [
+            pushSecret,
+            Effect.flip(broker.push(Q, SECRET, undefined)),
+            Effect.flip(broker.claim(Q, WorkerId.make("w"), 1)),
+          ],
+          { concurrency: "unbounded" },
+        ).pipe(Effect.andThen(broker.push(Q, SECRET, undefined))),
+      ),
+      { MAX_PENDING_MUTATIONS: "1" },
+      logs,
+    );
+
+    expect(logs).toEqual([
+      ["WARN", "mutations_refused", { queue: Q, refused: 2 }],
+      ["INFO", "commit_succeeded", { ...committed, revision: 1 }],
+      ["INFO", "commit_succeeded", { ...committed, revision: 2 }],
+    ]);
+    expectNoSecrets(logs);
+  });
+
+  function expectNoSecrets(logs: readonly unknown[]): void {
+    const text = JSON.stringify(logs);
+
+    expect(text).not.toContain(SECRET);
+    expect(text).not.toContain("lease-");
+  }
 });

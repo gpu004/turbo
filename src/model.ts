@@ -169,7 +169,7 @@ export function invariantViolation(
   completed: readonly CompletedJob[] = [],
 ): string | undefined {
   const ids = new Set<JobId>();
-  const keys = new Set<IdempotencyKey>();
+  const keys = new Map<IdempotencyKey, JobId>();
   const tokens = new Set<LeaseToken>();
 
   for (const job of jobs) {
@@ -177,11 +177,10 @@ export function invariantViolation(
     ids.add(job.id);
 
     if (job.idempotencyKey !== undefined) {
-      if (keys.has(job.idempotencyKey)) {
-        return `idempotency key ${job.idempotencyKey} is used by two jobs`;
-      }
+      const holder = keys.get(job.idempotencyKey);
 
-      keys.add(job.idempotencyKey);
+      if (holder) return `jobs ${holder} and ${job.id} have the same idempotency key`;
+      keys.set(job.idempotencyKey, job.id);
     }
 
     if (job.state === "pending") {
@@ -204,11 +203,10 @@ export function invariantViolation(
     ids.add(job.jobId);
 
     if (job.idempotencyKey !== undefined) {
-      if (keys.has(job.idempotencyKey)) {
-        return `idempotency key ${job.idempotencyKey} is used by two jobs`;
-      }
+      const holder = keys.get(job.idempotencyKey);
 
-      keys.add(job.idempotencyKey);
+      if (holder) return `jobs ${holder} and ${job.jobId} have the same idempotency key`;
+      keys.set(job.idempotencyKey, job.jobId);
     }
   }
 
@@ -305,6 +303,7 @@ interface QueueDraft {
   readonly openings: Opening[];
   readonly leaseTokenFor: (grant: number) => LeaseToken;
   readonly limits: Limits;
+  readonly shed: { pushes: number; leases: number };
   changedAt: Instant | undefined;
   lastMutationAt: Instant;
 }
@@ -362,6 +361,8 @@ const handlers: Handlers = {
         : { ...fields, idempotencyKey: mutation.idempotencyKey };
 
     if (!draft.limits.admitPush(job, draft.openings.length)) {
+      draft.shed.pushes += 1;
+
       return {
         ok: false,
         kind: "push",
@@ -476,6 +477,7 @@ function openDraft(
     openings: [],
     leaseTokenFor,
     limits,
+    shed: { pushes: 0, leases: 0 },
     changedAt: undefined,
     lastMutationAt: source.updatedAt,
   };
@@ -604,10 +606,24 @@ type ApplyMutation = <K extends MutationKind>(mutation: MutationOf<K>) => Result
 
 export type BatchMutation<A> = (apply: ApplyMutation) => A;
 
+export interface Shed {
+  readonly pushes: number;
+  readonly leases: number;
+}
+
 export type BatchPlan<A> = {
   readonly file: QueueFile;
   readonly results: readonly A[];
-} & ({ readonly changed: false } | { readonly changed: true; readonly body: string });
+  readonly shed: Shed;
+} & (
+  | { readonly changed: false }
+  | {
+      readonly changed: true;
+      readonly body: string;
+      readonly bytes: number;
+      readonly evicted: number;
+    }
+);
 
 interface Replay<A> {
   readonly draft: QueueDraft;
@@ -622,6 +638,7 @@ function shedNewWork<A>(
   maxBytes: number,
 ): Attempt<A> {
   let planned = attempt(refuseAllPushes);
+  const wantedGrants = planned.draft.grants.length;
 
   if (planned.bytes <= maxBytes) {
     const unusedComma = planned.draft.jobs.length === 0 ? 1 : 0;
@@ -638,6 +655,7 @@ function shedNewWork<A>(
     if (maxGrants >= planned.draft.grants.length) break;
 
     planned = attempt({ ...refuseAllPushes, maxGrants });
+    planned.draft.shed.leases = wantedGrants - planned.draft.grants.length;
   }
 
   return planned;
@@ -663,7 +681,14 @@ export const planBatch = Effect.fn(function* <A>(
   const full = replay(unlimited);
   const changedAt = full.draft.changedAt;
 
-  if (changedAt === undefined) return { file: source, changed: false, results: full.results };
+  const unchanged = ({ results, draft }: Replay<A>): BatchPlan<A> => ({
+    file: source,
+    changed: false,
+    results,
+    shed: draft.shed,
+  });
+
+  if (changedAt === undefined) return unchanged(full);
 
   const completed = full.draft.completed.filter((job) => !isAtOrAfter(changedAt, job.expiresAt));
   let planned: Attempt<A> = { ...full, ...serializeDraft(full.draft, completed, commitId) };
@@ -686,9 +711,9 @@ export const planBatch = Effect.fn(function* <A>(
     );
   }
 
-  const { draft, results, file, body } = planned;
+  const { draft, results, file, body, bytes } = planned;
 
-  if (draft.changedAt === undefined) return { file: source, changed: false, results };
+  if (draft.changedAt === undefined) return unchanged(planned);
 
   const violation = invariantViolation(file.jobs, file.completed);
 
@@ -699,7 +724,9 @@ export const planBatch = Effect.fn(function* <A>(
     });
   }
 
-  return { file, changed: true, body, results };
+  const evicted = completed.length - (file.completed?.length ?? 0);
+
+  return { file, changed: true, body, bytes, evicted, results, shed: draft.shed };
 });
 
 export function emptyQueue(queue: QueueName, now: Instant): QueueFile {

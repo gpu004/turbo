@@ -1,14 +1,4 @@
-import {
-  Cause,
-  Data,
-  Effect,
-  Layer,
-  Logger,
-  Schema,
-  SchemaIssue,
-  SchemaTransformation,
-  Stream,
-} from "effect";
+import { Data, Effect, Layer, Schema, SchemaIssue, SchemaTransformation, Stream } from "effect";
 import { QueueBroker, type Unavailable } from "./broker";
 import { Brokers, type BrokerCallFailed } from "./broker-client";
 import { Settings } from "./config";
@@ -21,6 +11,7 @@ import {
   QueueName,
   WorkerId,
 } from "./domain";
+import { causeMessage, log, logger } from "./log";
 import type { MutationResult } from "./model";
 import { route, type Route } from "./router";
 
@@ -136,18 +127,12 @@ const routes: ReadonlyArray<Route<Request, RequestError, Settings | Brokers>> = 
   ),
 ];
 
-const errorLogger = Logger.layer([Logger.withConsoleError(Logger.formatJson)]);
-
 export default {
   fetch(request: Request, env: Env): Promise<Response> {
     return Effect.runPromise(
       handleRequest(request).pipe(
         Effect.provide(
-          Layer.mergeAll(
-            Settings.fromEnv(env),
-            Brokers.fromNamespace(env.QUEUE_BROKER),
-            errorLogger,
-          ),
+          Layer.mergeAll(Settings.fromEnv(env), Brokers.fromNamespace(env.QUEUE_BROKER), logger),
         ),
       ),
     );
@@ -171,20 +156,17 @@ function handleRequest(request: Request): Effect.Effect<Response, never, Setting
     Effect.catchTag("HttpError", (error) =>
       Effect.succeed(json({ error: { code: error.code, message: error.message } }, error.status)),
     ),
-    Effect.catchCause((cause) => {
-      const error = Cause.squash(cause);
-
-      return Effect.logError("request_failed").pipe(
-        Effect.annotateLogs({
-          method: request.method,
-          path,
-          error: error instanceof Error ? error.message : String(error),
-        }),
+    Effect.catchCause((cause) =>
+      log("request_failed", {
+        method: request.method,
+        path,
+        error: causeMessage(cause),
+      }).pipe(
         Effect.as(
           json({ error: { code: "internal_error", message: "queue operation failed" } }, 500),
         ),
-      );
-    }),
+      ),
+    ),
   );
 }
 
